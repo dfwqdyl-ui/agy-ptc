@@ -1,0 +1,13 @@
+# 统一用 LF 入库和检出，避免 core.autocrlf 在 Rust、JS、测试脚本之间来回转换
+* text=auto eol=lf
+
+# cmd.exe 对 LF 换行的批处理解析不可靠，固定为 CRLF
+*.cmd text eol=crlf
+*.bat text eol=crlf
+
+# 二进制文件不做任何转换
+*.exe binary
+*.dll binary
+*.png binary
+*.jpg binary
+*.ico binary

@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "ptc": {
+      "command": "./bin/agy-ptc.exe",
+      "args": ["mcp"],
+      "tools": {
+        "run_code": { "eager": true },
+        "run": { "eager": true }
+      }
+    }
+  }
+}

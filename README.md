@@ -1,0 +1,281 @@
+# agy-ptc
+
+[English](README.md) | [简体中文](README.zh-CN.md)
+
+**Platform:** Windows 10/11 | **Runtime:** Node.js 24+ | **MCP Server:** `agy-ptc_ptc` | **License:** [MIT](LICENSE)
+
+`agy-ptc` is a Programmatic Tool Calling (PTC) plugin for Antigravity (Desktop & CLI). It exposes the `agy-ptc_ptc` MCP server with two eager-loaded tools—`run` and `run_code`—so coding agents can launch executables directly without shell overhead, batch independent commands in parallel, and filter large output before it enters model context. **Windows 10/11 only.**
+
+## Core Features
+
+- **Two focused tools**
+  - `run`: launches a single executable directly via an `argv` array (no shell wrapper; `.cmd`/`.bat` resolved via `PATHEXT`) and merges stdout/stderr in arrival order.
+  - `run_code`: executes an async JavaScript function body in a fresh Node.js process with built-in `run(file, args?, opts?)`, `pwsh(script, opts?)`, `bash(script, opts?)`, and the Node.js standard library, enabling `Promise.all` batching and in-process filtering/aggregation.
+- **Output budget & automatic spill**
+  - Returned text has a default budget of `8,800` UTF-8 bytes (configurable range `512–10,000`). Larger output automatically keeps its head and tail inline and spills the complete raw output to `%TEMP%\agy-ptc\spill\` (single-file hard cap `32 MiB`; stale temp files older than `24` hours are cleaned up on startup).
+- **Windows process-tree & timeout supervision**
+  - Timeout: default `120` seconds (hard cap `170` seconds, including queue wait).
+  - A Windows Job Object wraps the entire process tree and terminates descendant processes on error, per-command timeout (`unclean`), whole-call timeout, or host cancellation. On clean completion the Job is released (`release_clean`), and bounded orphan-pipe draining prevents leaked pipes from hanging tool calls.
+- **Built-in routing rules & self-check**
+  - Ships with [plugin/rules/AGENTS.md](plugin/rules/AGENTS.md) to guide agents across native file tools, native `run_command`, `run`, and `run_code`.
+  - Provides `agy-ptc doctor` to verify runtime dependencies, latency comparisons, Job Object cleanup, and orphan-pipe protection.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    Agent["Antigravity Host (Agent)"] -->|"MCP stdio (agy-ptc.exe mcp)"| Sup["Rust Supervisor (Slot / Job / Pipe / Budget & Spill / Stats)"]
+    Sup --> Node["Node.js 24+ Runtime (agy-ptc-runtime.cjs: run, pwsh, bash, stdlib)"]
+    Node --> Tree["Child Process Tree"]
+    Sup -.->|"Unrecoverable fault: fallback hint"| Fallback["Native run_command / File Tools"]
+    Fallback -.-> Agent
+```
+
+The Rust supervisor follows a strict four-layer unidirectional module architecture documented in [docs/adr/0001-module-dependency-direction.md](docs/adr/0001-module-dependency-direction.md) and enforced by [tests/architecture.rs](tests/architecture.rs):
+
+- `mcp` / `doctor` → `supervisor` → `output` → `config`
+- `stats` → `config` (same layer as `output`, used by `mcp` and `main`, not `doctor`)
+
+## Performance Benchmark
+
+Measured on Release build (`agy-ptc 0.1.0`, Node `v24.21.0`, PowerShell `7.6.11`, `git version 2.56.1.windows.1`, Windows 11 x64 `10.0.26300`, AMD Ryzen 9 3950X, 10 measured samples + 2 warmups; see [docs/benchmark.md](docs/benchmark.md)):
+
+| Scenario | Native Calls | PTC Calls | Native P50 / P95 | PTC P50 / P95 | Speedup | Native Bytes | PTC Bytes | Context Reduction |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| S1 Single command (`git status --short`) | 1 | 1 | `389.5` / `408.3 ms` | `135.8` / `141.3 ms` | **2.87x** | `0 B` | `11 B` | `0.0%` |
+| S2 Multi-command batch (5 independent checks) | 5 | 1 | `1993.1` / `2153.8 ms` | `199.0` / `210.9 ms` | **10.01x** | `557 B` | `597 B` | `-7.2%` |
+| S3 Large output filtering (400 KB log → summary & `ERROR` lines) | 1 | 1 | `380.7` / `393.7 ms` | `70.2` / `72.6 ms` | **5.42x** | `409,691 B` | `549 B` | **99.9%** |
+| S4 Budget guard & spill (100 KB text) | 1 | 1 | `384.5` / `407.1 ms` | `131.1` / `136.8 ms` | **2.93x** | `102,411 B` | `8,798 B` | **91.4%** |
+
+- In `agy-ptc doctor` (this machine, median of 3): direct `argv git --version` took `71 ms` vs cold `pwsh` `420 ms` (**5.9x** faster).
+- Reproduce locally (full report in [docs/benchmark.md](docs/benchmark.md); CI/perf regression suite in [tests/accept_perf.rs](tests/accept_perf.rs)):
+
+```powershell
+node scripts/benchmark.mjs --exe plugin/bin/agy-ptc.exe --samples 10
+```
+
+## Quick Install & Clean Uninstall
+
+### Requirements
+
+- **OS**: Windows 10 / 11
+- **Required runtime**: Node.js 24 or later (on `PATH`, or pointed to by `AGY_PTC_NODE`)
+- **Optional runtimes**:
+  - PowerShell 7 (for `pwsh()`, discovered on `PATH` / default install dir, or via `AGY_PTC_PWSH`)
+  - Git for Windows (for `bash()`, or via `AGY_PTC_BASH`; explicitly rejects `System32\bash.exe` / WSL)
+- **Building from source**: Rust toolchain (Edition 2024 with `clippy` and `rustfmt`), npm, and PowerShell 7
+
+> **Name clash warning:** the public project `Aliothmoon/agy-ptc` shares the same plugin name (its MCP server key is `vm` and its tool is `exec`). Run `agy plugin list` and uninstall or disable it before installing this plugin.
+
+### One-Click Install
+
+[install.ps1](install.ps1) writes **only** to `<plugins-root>\agy-ptc\`. It **never modifies native Antigravity global configuration** (such as `%USERPROFILE%\.gemini\antigravity\mcp_config.json`) or sibling plugins:
+
+```powershell
+# User-level install (default): %USERPROFILE%\.gemini\config\plugins\agy-ptc
+pwsh -File install.ps1
+
+# Workspace-level install: <workspace>\.agents\plugins\agy-ptc
+pwsh -File install.ps1 -Scope Workspace -Workspace "<path>"
+
+# Force build from source via package.ps1 and then install
+pwsh -File install.ps1 -FromSource
+
+# Build & package only into plugin\bin\
+pwsh -File package.ps1
+```
+
+Verify the installation (exit code `0` with all checks `ok` means ready):
+
+```powershell
+# Repo checkout
+.\plugin\bin\agy-ptc.exe doctor
+
+# Installed copy (user-level default)
+& "$env:USERPROFILE\.gemini\config\plugins\agy-ptc\bin\agy-ptc.exe" doctor
+```
+
+### Clean Uninstall
+
+[uninstall.ps1](uninstall.ps1) validates that `plugin.json` has `name` strictly equal to `agy-ptc` before deleting, **never touches native client configuration or sibling plugins**, and preserves local stats by default:
+
+```powershell
+# Uninstall user-level plugin (keeps local stats and temp files)
+pwsh -File uninstall.ps1
+
+# Uninstall workspace-level plugin
+pwsh -File uninstall.ps1 -Scope Workspace -Workspace "<path>"
+
+# Also remove temp spill directory (%TEMP%\agy-ptc)
+pwsh -File uninstall.ps1 -CleanTemp
+
+# Also remove temp spill directory and stats data (%LOCALAPPDATA%\agy-ptc)
+pwsh -File uninstall.ps1 -PurgeData
+```
+
+See [plugin/INSTALL.md](plugin/INSTALL.md) for manual installation details and known limitations (fresh swarm workers spawned without `fork: "coordinator"` do not receive plugin MCP tools or routing rules due to host loading behavior).
+
+## Usage Examples & Tool Routing
+
+| Scenario | Recommended Tool | Notes |
+| --- | --- | --- |
+| Read or edit a single file | Native file tools | No subprocess needed |
+| Single executable command (no JS filtering/branching, any output size) | `agy-ptc_ptc.run` | Pass `argv` array and required absolute `cwd`; optional `env`, `timeout_ms`, `max_output_bytes` |
+| Multiple commands, JS filtering/aggregation, exit-code branching, separate stderr, or `pwsh()`/`bash()` | `agy-ptc_ptc.run_code` | Pass required absolute `cwd` and async JS body; batch lightweight independent commands with `Promise.all` |
+| Tasks over 170 seconds, daemons/watchers, or interactive commands | Native `run_command` | Avoids the 170-second hard cap and process-tree termination |
+
+All helpers inside `run_code` resolve to `{ code, stdout, stderr, timedOut, truncated }` (non-zero exit codes do not throw; stdout and stderr are separated).
+
+### Example 1: Single command with `run`
+
+```json
+{
+  "argv": ["rg", "-l", "TODO", "src"],
+  "cwd": "E:\\Downloads\\AGY-PTC"
+}
+```
+
+### Example 2: Parallel batch and aggregation with `run_code`
+
+```json
+{
+  "code": "const [s, t] = await Promise.all([run('git', ['status', '--short']), run('rg', ['-c', 'TODO', 'src'])]);\nif (s.code !== 0 || s.truncated) throw new Error(s.stderr || 'status failed/truncated');\nconsole.log(s.stdout.trim() || 'clean');\nif (t.stdout) console.log(t.stdout.trim());",
+  "cwd": "E:\\Downloads\\AGY-PTC"
+}
+```
+
+### Example 3: Large-output filtering, `pwsh()`, and `bash()`
+
+```json
+{
+  "code": "const r = await pwsh('Get-ChildItem src -Recurse -File | ForEach-Object { $_.FullName }');\nconst rs = r.stdout.split(/\\r?\\n/).filter((l) => l.endsWith('.rs'));\nconsole.log(`rs files: ${rs.length}`);",
+  "cwd": "E:\\Downloads\\AGY-PTC"
+}
+```
+
+### Example 4: Over-budget head/tail retention & spill path
+
+When output exceeds `max_output_bytes` (default `8,800` bytes), the response preserves the beginning and end inline and appends the full raw spill path under `%TEMP%\agy-ptc\spill\`:
+
+```json
+{
+  "argv": ["git", "log", "--stat", "-n", "100"],
+  "cwd": "E:\\Downloads\\AGY-PTC",
+  "max_output_bytes": 4096
+}
+```
+
+## Graceful Fallback & Degradation
+
+`agy-ptc` applies three layers of protection so failures never block an agent session:
+
+1. **Full host isolation**: plugin binaries, config, and stats stay isolated from native client tooling. Uninstalling or failing to launch `agy-ptc` leaves native `run_command` and file tools unaffected.
+2. **Selective server-side fallback hints**: for unrecoverable PTC/environment/infrastructure faults defined in `FaultKind::suggests_native_fallback()` ([src/output/mod.rs](src/output/mod.rs))—such as missing Node.js, runtime, Job/pipe failures, runtime version mismatch, or missing `pwsh`/Git Bash—the server appends `; fallback: use native run_command`. User script syntax errors and missing user commands (`ENOENT`) do **not** emit misleading fallback hints.
+3. **Agent routing contract**: [plugin/rules/AGENTS.md](plugin/rules/AGENTS.md) instructs agents to immediately fall back to native `run_command` (or native file tools) when PTC is unavailable, reports environment/runtime errors, hits the 170-second or queue timeout, or runs into batch/interactive limits instead of retrying in a loop.
+
+Verified by [tests/fallback_degradation.rs](tests/fallback_degradation.rs).
+
+## Security Model & Boundaries
+
+- **Trusted local supervisor, not a sandbox**: `agy-ptc` executes with the caller's full OS user permissions; `node:vm` is used only to preserve stack-trace line numbers, not for isolation.
+- **No-shell direct launching**: `run` and `run()` invoke executables directly without a shell wrapper. Note Windows `.cmd`/`.bat` wrappers (`npm`, `pnpm`, `npx`) go through `cmd.exe` (8,191-char command-line limit, no newlines in args, possible `%VAR%` re-expansion).
+- **Privacy-safe local stats by default**: call stats record metadata only (no command args, code bodies, raw errors, or paths). Stats storage stays on a local volume and rejects UNC paths and reparse points (symlinks/junctions).
+- **Handle isolation & Job Object semantics**: each call runs in a Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK`. Processes still inside the Job are terminated on error, per-command timeout (`unclean`), whole-call timeout, or host cancellation; on clean completion the Job is released (`release_clean`) while intentionally detached breakaway processes can outlive the call, and pipe draining remains bounded.
+
+See [SECURITY.md](SECURITY.md) for the full security policy and vulnerability reporting process.
+
+## CLI Subcommands
+
+```text
+agy-ptc mcp          # Start MCP stdio server (invoked by plugin/mcp_config.json)
+agy-ptc doctor       # Check Node / runtime / PowerShell 7 / Git Bash / latency / Job / orphan pipes
+agy-ptc stats        # Inspect local call statistics and error attribution
+agy-ptc --version    # Print package version (or -V)
+```
+
+### `agy-ptc stats` & Retention
+
+```text
+agy-ptc stats [--days <1..=3650> | --all] [--defects] [--limit <1..=10000>] [--by-version] [--show-context] [--json]
+```
+
+- **Window & filtering**: defaults to the last `7` UTC days (`[today_utc - (N - 1)d 00:00:00Z, now]`); `--all` reads all retained records (mutually exclusive with `--days`); `--limit` (default `50`) caps hotspots, defect entries, and `--json` `defects`.
+- **Views & output**: prints a four-section summary by default (overview, 6-category attribution funnel, hotspots & allowlisted `run` commands, recent defect excerpts); `--defects` expands suspect plugin/environment defects and auxiliary anomaly flags (newest `ts` first, reverse file order on ties); `--by-version` compares metrics across builds; `--json` emits `schema_version: 1` JSON.
+- **Exit codes**: `0` success (including missing dir or 0 valid records); `1` unreadable dir/file or local path security check failure; `2` invalid, out-of-range, duplicate, or conflicting arguments.
+- **Storage, `90 days` retention & privacy**: records are appended to UTC monthly JSONL files at `%LOCALAPPDATA%\agy-ptc\stats\calls-YYYY-MM.jsonl`. Months whose last day is more than `90 days` before the current UTC date are automatically deleted on MCP startup and on the first write after a UTC day rollover. Default mode stores **zero raw caller content**. Enabling `AGY_PTC_STATS_CAPTURE_CONTEXT` captures truncated debug context on non-`ok` or auxiliary-anomaly calls (which may contain sensitive arguments, paths, or error output); even historical debug context is hidden unless `--show-context` is explicitly passed.
+
+## Environment Variables
+
+Official runtime configuration variables (all optional):
+
+| Variable | Description | Default |
+| --- | --- | --- |
+| `AGY_PTC_NODE` | Override path to `node.exe` | Search `PATH` for `node.exe` |
+| `AGY_PTC_PWSH` | Override path to `pwsh.exe` | Search `PATH` and `%ProgramFiles%\PowerShell\7\pwsh.exe` |
+| `AGY_PTC_BASH` | Override path to Git Bash `bash.exe` | Resolve via `git.exe`, registry, and common paths (rejects System32/WSL) |
+| `AGY_PTC_RUNTIME` | Override path to runtime bundle | `agy-ptc-runtime.cjs` beside `agy-ptc.exe` |
+| `AGY_PTC_MAX_CONCURRENCY` | Max concurrent executions (clamped to `1–16`) | `4` |
+| `AGY_PTC_STATS` | Stats write/cleanup switch (`0`/`false`/`off` disables; CLI reads unaffected) | Enabled |
+| `AGY_PTC_STATS_DIR` | Override stats log directory (local volume only; rejects reparse points/UNC) | `%LOCALAPPDATA%\agy-ptc\stats` |
+| `AGY_PTC_STATS_CAPTURE_CONTEXT` | Debug switch to capture truncated failure context (`1`/`true`/`on`; disables zero-sensitive guarantee) | Disabled |
+
+Test-only variables are prefixed with `AGY_PTC_TEST_*` and documented in [src/config.rs](src/config.rs).
+
+### Build-Time Variable
+
+- `AGY_PTC_BUILD_ID`: read only at compile time by [build.rs](build.rs) to override the `build` field in stats records (ASCII alphanumeric, `.`, `+`, `-`, `_`, ≤ 64 bytes; invalid/oversized values fall back). When unset, `build.rs` probes `<CargoVersion>+<short-hash>` (appending `-dirty` when tracked files differ) and falls back silently to `<CargoVersion>`. [package.ps1](package.ps1) computes and passes this automatically for release builds. `agy-ptc --version` / `-V` and runtime version checks always use `<CargoVersion>` only.
+
+## Repository Structure
+
+```text
+.
+├── src/                    # Rust supervisor (mcp / supervisor / output / stats / doctor / config)
+├── runtime/                # Node.js runtime source and esbuild bundle scripts
+├── plugin/                 # Distributable plugin directory (plugin.json / mcp_config.json / rules / assets / bin)
+├── tests/                  # Integration, acceptance, architecture, fallback, and replay tests
+├── docs/                   # ADRs, agent docs, and benchmark report
+├── scripts/                # benchmark.mjs and check-host-transcript.ps1
+├── perf/                   # Performance baseline data (baseline.json)
+├── tools/                  # Replay and helper utilities
+├── install.ps1             # One-click idempotent installer
+├── uninstall.ps1           # Safe clean uninstaller
+├── package.ps1             # Build, verify runtime, package release, and optional install script
+├── CONTRIBUTING.md         # Contribution guide
+├── SECURITY.md             # Security policy & boundaries
+├── THIRD_PARTY_NOTICES.md  # Third-party license notices
+├── LICENSE                 # MIT License
+├── README.md               # English README (default)
+└── README.zh-CN.md         # Simplified Chinese README
+```
+
+## Development & Testing
+
+```powershell
+# 1. After editing runtime/src, rebuild and verify bundle consistency
+Push-Location runtime
+npm ci
+npm run build
+npm run check
+Pop-Location
+
+# 2. Format and lint gates (enforced by package.ps1)
+cargo fmt --check
+cargo clippy --all-targets --locked -- -D warnings
+
+# 3. Run unit and integration tests
+cargo test
+
+# 4. Optional stricter test switches
+# $env:AGY_PTC_TEST_REQUIRE_ALL = '1'   # Fail instead of skip when pwsh/bash are missing
+# $env:AGY_PTC_TEST_HEAVY = '1'         # Run heavy concurrency and soak tests
+# $env:AGY_PTC_TEST_PERF = '1'          # Run perf regression checks (set 'record' to update baseline)
+
+# 5. Inspect agy-ptc tool calls in the latest host transcript
+pwsh -NoProfile -File scripts\check-host-transcript.ps1 -Latest
+```
+
+See [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+## License
+
+Released under the [MIT License](LICENSE). Copyright (c) 2026 dfwqdyl.

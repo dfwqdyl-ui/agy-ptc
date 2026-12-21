@@ -1,0 +1,10 @@
+{
+  "name": "agy-ptc",
+  "displayName": "AGY PTC",
+  "description": "Programmatic tool calling MCP server for Antigravity on Windows, providing eager run_code and run tools with Job Object cleanup and orphan-pipe protection.",
+  "version": "0.1.0",
+  "logo": "assets/logo.svg",
+  "author": "dfwqdyl",
+  "homepage": "https://github.com/dfwqdyl-ui/agy-ptc",
+  "repository": "https://github.com/dfwqdyl-ui/agy-ptc"
+}

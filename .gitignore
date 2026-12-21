@@ -1,0 +1,16 @@
+/target/
+/runtime/node_modules/
+# 插件目录里的二进制由构建产生；运行时单文件 plugin/bin/agy-ptc-runtime.cjs 提交入库
+/plugin/bin/*.exe
+/plugin/bin/*.pdb
+
+# 实现子代理的 worktree
+/.claude/worktrees/
+
+# 本地开发草稿、spec 与验收记录（不随开源仓库发布）
+/.scratch/
+
+# tools/replay 本地层：真实配置和本地工作目录（语料、副本、结果）不入库
+tools/replay/local.config.json
+tools/replay/work/
+tools/replay/py/__pycache__/

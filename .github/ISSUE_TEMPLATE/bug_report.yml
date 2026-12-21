@@ -1,0 +1,53 @@
+name: Bug Report
+description: Report a reproducible bug in agy-ptc
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! For security vulnerabilities, please use [GitHub Private Vulnerability Reporting](https://github.com/dfwqdyl-ui/agy-ptc/security/advisories/new) instead of a public issue.
+  - type: input
+    id: version
+    attributes:
+      label: agy-ptc version
+      description: Output of `agy-ptc --version`
+      placeholder: "agy-ptc 0.1.0"
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment (Windows / Node.js / PowerShell)
+      description: OS build, `node --version`, and `pwsh --version`
+      placeholder: "Windows 11 24H2 / Node v24.x / PowerShell 7.x"
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: "`agy-ptc doctor` output"
+      description: Paste the output of `agy-ptc doctor` (redact any sensitive paths if needed).
+      render: text
+    validations:
+      required: false
+  - type: textarea
+    id: steps
+    attributes:
+      label: Reproduction steps
+      description: Minimal command, `run` / `run_code` payload, or steps to reproduce.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: Include error messages, exit codes, or unexpected output.
+    validations:
+      required: true

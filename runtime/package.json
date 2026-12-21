@@ -1,0 +1,17 @@
+{
+  "name": "agy-ptc-runtime",
+  "private": true,
+  "license": "MIT",
+  "repository": "https://github.com/dfwqdyl-ui/agy-ptc",
+  "description": "agy-ptc 的 Node 程序运行时；打包成 plugin/bin/agy-ptc-runtime.cjs 随插件分发",
+  "scripts": {
+    "build": "node build.cjs",
+    "check": "node build.cjs --check"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  },
+  "dependencies": {
+    "cross-spawn": "7.1.2"
+  }
+}

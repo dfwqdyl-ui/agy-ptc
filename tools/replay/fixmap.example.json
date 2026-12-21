@@ -1,0 +1,5 @@
+[
+  ["run_not_exe", "E1：run() 只启动 .exe/.com 或经 cmd.exe 执行 .cmd/.bat，其余按启动失败报错"],
+  ["run_error", "E1：run() 启动解析规则变化（启动失败的报错方式）"],
+  ["fffd_new", "D2：正常 EOF 时不完整的 UTF-8 回退 GB18030"]
+]

@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="12" y1="12" x2="116" y2="116" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E293B"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="48" y1="42" x2="84" y2="86" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#34D399"/>
+    </linearGradient>
+  </defs>
+  <!-- 约 10% 外围透明留白，深邃圆角底配高光描边，兼顾亮/暗双主题 -->
+  <rect x="12" y="12" width="104" height="104" rx="24" fill="url(#bg)" stroke="#38BDF8" stroke-opacity="0.4" stroke-width="2.5"/>
+  <!-- 左花括号 { ：代表程序化代码 -->
+  <path d="M40 38 C32 38 30 42 30 48 L30 56 C30 61 27 64 23 64 C27 64 30 67 30 72 L30 80 C30 86 32 90 40 90"
+        stroke="#E2E8F0" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- 右花括号 } -->
+  <path d="M88 38 C96 38 98 42 98 48 L98 56 C98 61 101 64 105 64 C101 64 98 67 98 72 L98 80 C98 86 96 90 88 90"
+        stroke="#E2E8F0" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- 命令行提示符 >_ ：代表直启命令调用 -->
+  <path d="M47 48 L64 62 L47 76"
+        stroke="url(#accent)" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M64 78 L81 78"
+        stroke="#34D399" stroke-width="8" stroke-linecap="round"/>
+</svg>

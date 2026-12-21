@@ -1,0 +1,19 @@
+{
+  "workRoot": "D:/replay-work",
+  "sources": {
+    "my-app": { "path": "D:/src/my-app", "deps": ["node_modules"] },
+    "my-lib": { "path": "D:/src/my-lib", "deps": [] }
+  },
+  "protected": ["D:/src/other-repo-that-must-stay-untouched"],
+  "agyRoots": [
+    { "name": "desktop", "root": "C:/Users/<用户名>/.gemini/antigravity" },
+    { "name": "cli", "root": "C:/Users/<用户名>/.gemini/antigravity-cli" }
+  ],
+  "pwsh": "C:/Program Files/PowerShell/7/pwsh.exe",
+  "python": "python",
+  "envPassthrough": ["CARGO_HOME", "RUSTUP_HOME"],
+  "maxCopyBytes": 5368709120,
+  "forbidDrives": ["C:"],
+  "planSkipPathPrefixes": ["D:/"],
+  "planAllowPathPrefixes": ["D:/replay-work"]
+}

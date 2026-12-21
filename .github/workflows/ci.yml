@@ -1,0 +1,95 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Build & Test (Windows)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check runtime bundle
+        working-directory: runtime
+        run: npm run check
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Install ripgrep (required by AGY_PTC_TEST_REQUIRE_ALL=1)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not (Get-Command rg -ErrorAction SilentlyContinue)) {
+            choco install ripgrep --no-progress --yes
+            if ($LASTEXITCODE -ne 0) { throw "choco install ripgrep failed with exit code $LASTEXITCODE" }
+          }
+          rg --version
+          if ($LASTEXITCODE -ne 0) { throw "rg --version failed with exit code $LASTEXITCODE" }
+
+      - name: Test
+        env:
+          AGY_PTC_TEST_REQUIRE_ALL: "1"
+        run: cargo test --locked
+
+      - name: Package plugin
+        shell: pwsh
+        run: pwsh -File package.ps1
+
+      - name: Run doctor self-check
+        shell: pwsh
+        run: .\plugin\bin\agy-ptc.exe doctor
+
+      - name: Install / uninstall smoke check
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($shell in @('pwsh', 'powershell.exe')) {
+            $tmpBase = Join-Path $env:RUNNER_TEMP ("agy-ptc-smoke-" + [guid]::NewGuid().ToString('N'))
+            $pluginRoot = Join-Path $tmpBase 'plugins'
+            New-Item -ItemType Directory -Force -Path $pluginRoot | Out-Null
+            try {
+              & $shell -NoProfile -ExecutionPolicy Bypass -File install.ps1 -InstallTo $pluginRoot
+              if ($LASTEXITCODE -ne 0) {
+                throw "$shell install.ps1 failed with exit code $LASTEXITCODE"
+              }
+              if (-not (Test-Path (Join-Path $pluginRoot 'agy-ptc\bin\agy-ptc.exe'))) {
+                throw "$shell install smoke check did not produce agy-ptc.exe"
+              }
+              & $shell -NoProfile -ExecutionPolicy Bypass -File uninstall.ps1 -InstallTo $pluginRoot
+              if ($LASTEXITCODE -ne 0) {
+                throw "$shell uninstall.ps1 failed with exit code $LASTEXITCODE"
+              }
+              if (Test-Path (Join-Path $pluginRoot 'agy-ptc')) {
+                throw "$shell uninstall smoke check left agy-ptc directory behind"
+              }
+            } finally {
+              if (Test-Path $tmpBase) {
+                Remove-Item -Recurse -Force $tmpBase
+              }
+            }
+          }

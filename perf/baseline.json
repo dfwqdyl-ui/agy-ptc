@@ -1,0 +1,51 @@
+{
+  "machine": {
+    "arch": "x86_64",
+    "cpus": 32,
+    "os": "windows"
+  },
+  "node": "v24.21.0",
+  "note": "由 AGY_PTC_TEST_PERF=record cargo test --test accept_perf 生成；判定只在同一机器、同一构建档位下有意义",
+  "profile": "debug",
+  "replay": {
+    "debug/core": {
+      "pwsh": {
+        "byte_ratio": 0.16596150488240588,
+        "overhead_p50_ms": 80.52750000000003,
+        "overhead_p95_ms": 166.07450000000006,
+        "samples": 31
+      },
+      "run": {
+        "byte_ratio": 0.0036914980790956797,
+        "overhead_p50_ms": 85.37429999999999,
+        "overhead_p95_ms": 133.7575,
+        "samples": 9
+      }
+    },
+    "note": "由 AGY_PTC_TEST_PERF=record cargo test --test replay_hermetic 写入（只改写本节）；键为 <构建档位>/<套件>，值为 agy-ptc 相对原生基准的额外耗时"
+  },
+  "samples": 30,
+  "shapes": {
+    "bash_empty": {
+      "p50_ms": 152.5,
+      "p95_ms": 160.9
+    },
+    "native_pwsh_empty": {
+      "p50_ms": 230.1,
+      "p95_ms": 237.0
+    },
+    "pwsh_empty": {
+      "p50_ms": 373.5,
+      "p95_ms": 389.9
+    },
+    "run_code_empty": {
+      "p50_ms": 78.5,
+      "p95_ms": 83.1
+    },
+    "run_git_version": {
+      "p50_ms": 145.6,
+      "p95_ms": 162.1
+    }
+  },
+  "warmup": 3
+}
