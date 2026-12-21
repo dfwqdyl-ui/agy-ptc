@@ -318,6 +318,18 @@ fn killing_agy_ptc_mid_calls_cleans_every_tree() {
             );
             running.push(dir);
         }
+        // 先发 4 个 running 并等它们全部占满 4 个并发槽位，再发 2 个 queued，
+        // 避免 6 个请求并发到达 tokio 时 queued 抢先拿到槽位把某个 running 挤进队列导致假失败。
+        let procs: Vec<(String, Option<Tracked>)> = running
+            .iter()
+            .enumerate()
+            .flat_map(|(i, d)| {
+                open_round(d, &["node", "daemon", "grand", "child"], &format!("{h:?} run{i}"))
+                    .into_iter()
+                    .map(move |(n, t)| (format!("run{i}/{n}"), t))
+            })
+            .collect();
+        assert!(procs.iter().all(|(_, t)| t.as_ref().is_some_and(|t| t.alive())), "{h:?}: 进程树没有全部就绪");
         let queued: Vec<PathBuf> = (0..2)
             .map(|i| {
                 let (dir, prelude) = fx.round(&format!("queued{i}"));
@@ -333,16 +345,7 @@ fn killing_agy_ptc_mid_calls_cleans_every_tree() {
                 dir
             })
             .collect();
-        let procs: Vec<(String, Option<Tracked>)> = running
-            .iter()
-            .enumerate()
-            .flat_map(|(i, d)| {
-                open_round(d, &["node", "daemon", "grand", "child"], &format!("{h:?} run{i}"))
-                    .into_iter()
-                    .map(move |(n, t)| (format!("run{i}/{n}"), t))
-            })
-            .collect();
-        assert!(procs.iter().all(|(_, t)| t.as_ref().is_some_and(|t| t.alive())), "{h:?}: 进程树没有全部就绪");
+        std::thread::sleep(Duration::from_millis(200));
         c.kill();
         assert_dead(&procs, Duration::from_secs(5), &format!("{h:?} after killing agy-ptc"));
         let left = wait_marker_gone(&fx.marker(), Duration::from_secs(5));
