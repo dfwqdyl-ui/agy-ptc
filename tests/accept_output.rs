@@ -262,7 +262,9 @@ fn chinese_and_spaces_in_cwd_env_and_file_names() {
         let dir = temp.join(CN_DIR);
         std::fs::create_dir_all(&dir).unwrap();
         let cmd = dir.join("带 空格 脚本.cmd");
-        std::fs::write(&cmd, "@echo cmd-ok %*\r\n").unwrap();
+        // 通过子 node 以 UTF-8 写出参数，避免英文 Windows（OEM CP437）下 cmd.exe 内建 echo 把中文变成 '?'
+        std::fs::write(&cmd, "@node -e \"process.stdout.write('cmd-ok ' + process.argv[1] + '\\r\\n')\" -- %*\r\n")
+            .unwrap();
         let key = "AGY_PTC_中文 键";
         let val = "值 with 空格 😀 %PATH% ^& \"q\"";
         let mut c = connect_in(h, &temp, &[]);
@@ -287,7 +289,7 @@ fn chinese_and_spaces_in_cwd_env_and_file_names() {
         assert_eq!(v["env"], val, "{h:?}: {v}");
         assert!(v["files"].as_array().unwrap().contains(&json!("相对 文件 😀.txt")), "{h:?}: {v}");
         assert_eq!(v["kid"], json!([d, val, "内容"]), "{h:?}: {v}");
-        assert_eq!(v["cmd"], json!([0, "cmd-ok \"参数 一\"\r\n"]), "{h:?}: {v}");
+        assert_eq!(v["cmd"], json!([0, "cmd-ok 参数 一\r\n"]), "{h:?}: {v}");
         if pwsh {
             assert_eq!(v["ps"], json!([0, format!("{d}|{val}"), ""]), "{h:?}: {v}");
         }
@@ -296,7 +298,7 @@ fn chinese_and_spaces_in_cwd_env_and_file_names() {
         }
         // run 工具：可执行文件路径和 cwd 都含中文与空格
         let (text, is_error) = c.call_text("run", json!({ "argv": [cmd, "参数 二"], "cwd": dir }));
-        assert_eq!((text.as_str(), is_error), ("cmd-ok \"参数 二\"\r\n", false), "{h:?}");
+        assert_eq!((text.as_str(), is_error), ("cmd-ok 参数 二\r\n", false), "{h:?}");
         // 超预算时的落盘路径在含中文和空格的临时根下，能按标记里的路径读回
         let code = r#"for (let i = 0; i < 3000; i++) console.log(`中文 行 ${i}`)"#;
         let (text, _) = c.call_text("run_code", json!({ "code": code, "cwd": dir, "max_output_bytes": 1000 }));
