@@ -1,4 +1,4 @@
-// agy-ptc-runtime version=0.1.0 source-hash=8ece999b1dd0d7df
+// agy-ptc-runtime version=0.1.0 source-hash=cb0ac66e52c13859
 "use strict";
 var __getOwnPropNames = Object.getOwnPropertyNames;
 var __commonJS = (cb, mod) => function __require() {
@@ -185,11 +185,15 @@ var require_result = __commonJS({
     var metaWritten = false;
     var unclean = false;
     var statsProvider = null;
+    var commitHook = null;
     function init(payload2) {
       paths = { meta: payload2.metaPath, ret: payload2.returnPath };
     }
     function setStatsProvider(fn) {
       statsProvider = fn;
+    }
+    function setCommitHook(fn) {
+      commitHook = fn;
     }
     function markUnclean() {
       unclean = true;
@@ -197,6 +201,7 @@ var require_result = __commonJS({
     function writeMeta(meta) {
       if (metaWritten) return false;
       metaWritten = true;
+      if (commitHook) commitHook();
       const stats = statsProvider ? statsProvider() : void 0;
       const all = {
         runtimeVersion: RUNTIME_VERSION,
@@ -277,7 +282,7 @@ var require_result = __commonJS({
       if (!writeMeta({ status: "unfinished", message, line: null })) return;
       exitAfterFlush(1);
     }
-    module2.exports = { init, setStatsProvider, complete, fail, exited, unfinished, markUnclean };
+    module2.exports = { init, setStatsProvider, setCommitHook, complete, fail, exited, unfinished, markUnclean };
   }
 });
 
@@ -849,7 +854,11 @@ var require_helper = __commonJS({
       spawnError: 0,
       timedOut: 0,
       truncated: 0,
-      helperBytes: 0
+      helperBytes: 0,
+      queued: 0,
+      // 进过等待队列的命令数
+      peakConcurrency: 0
+      // 同时占用槽位数的最大值
     };
     function getStats() {
       return { ...stats };
@@ -868,10 +877,8 @@ var require_helper = __commonJS({
         return false;
       }
     }
-    function classifySpawnError(_err, name, optsCwd) {
-      if (optsCwd !== void 0 && optsCwd !== null && !isExistingDir(String(optsCwd))) {
-        return "helper_cwd_not_found";
-      }
+    function classifySpawnError({ name, cwd, explicitCwd }) {
+      if (explicitCwd && !isExistingDir(cwd)) return "helper_cwd_not_found";
       if (name === "pwsh") return "pwsh_spawn_failed";
       if (name === "bash") return "bash_spawn_failed";
       return "cmd_spawn_failed";
@@ -882,7 +889,9 @@ var require_helper = __commonJS({
       bashOverride: null,
       gitRegistry: true,
       scriptDir: null,
-      systemRoot: "C:\\Windows"
+      systemRoot: "C:\\Windows",
+      concurrency: 8
+      // 负载没给有效值时的回退
     };
     function configure(c) {
       config = { ...config, ...c };
@@ -911,7 +920,7 @@ var require_helper = __commonJS({
       return mergeEnv(base, overrides);
     }
     var CMD_MAX_COMMAND_LINE = 8191;
-    function spawnCommand(file, args, opts, stdio, name = "run") {
+    function prepareCommand(file, args, opts, name = "run") {
       if (typeof file !== "string" || file === "") {
         throw tagError(new TypeError("run: the executable must be a non-empty string"), "helper_invalid_args");
       }
@@ -919,8 +928,10 @@ var require_helper = __commonJS({
       if (!Array.isArray(args)) throw tagError(new TypeError("run: args must be an array of strings"), "helper_invalid_args");
       args = args.map(String);
       opts = opts || {};
-      const options = { stdio, windowsHide: true, env: childEnv(opts.env) };
-      if (opts.cwd !== void 0 && opts.cwd !== null) options.cwd = String(opts.cwd);
+      const explicitCwd = opts.cwd !== void 0 && opts.cwd !== null;
+      const cwd = explicitCwd ? require("node:path").resolve(process.cwd(), String(opts.cwd)) : process.cwd();
+      const options = { windowsHide: true, env: childEnv(opts.env), cwd };
+      const target = { file, name, cwd, explicitCwd };
       let parsed;
       try {
         parsed = crossSpawn._parse(file, args, options);
@@ -933,14 +944,14 @@ var require_helper = __commonJS({
             "cmd_newline_in_args"
           );
         }
-        throw tagError(e, classifySpawnError(e, name, options.cwd));
+        throw tagError(e, classifySpawnError(target));
       }
       if (!parsed.file) {
         const err = new Error(
           `run: cannot start ${file}: ENOENT: not found as an executable on PATH (shell built-ins such as dir or echo are not programs: use pwsh() or bash())`
         );
         err.code = "ENOENT";
-        const code = options.cwd !== void 0 && !isExistingDir(options.cwd) ? "helper_cwd_not_found" : name === "pwsh" ? "pwsh_spawn_failed" : name === "bash" ? "bash_spawn_failed" : "cmd_not_found_enoent";
+        const code = explicitCwd && !isExistingDir(cwd) ? "helper_cwd_not_found" : name === "pwsh" ? "pwsh_spawn_failed" : name === "bash" ? "bash_spawn_failed" : "cmd_not_found_enoent";
         throw tagError(err, code);
       }
       const viaShell = !!parsed.options.windowsVerbatimArguments;
@@ -965,11 +976,45 @@ var require_helper = __commonJS({
         }
       }
       const command = viaShell ? parsed.command : parsed.file;
+      return { ...target, command, args: parsed.args, options: parsed.options };
+    }
+    function launchPrepared(prepared, stdio) {
       try {
-        return require("node:child_process").spawn(command, parsed.args, parsed.options);
+        return require("node:child_process").spawn(prepared.command, prepared.args, { ...prepared.options, stdio });
       } catch (e) {
-        throw tagError(e, classifySpawnError(e, name, options.cwd));
+        throw tagError(e, classifySpawnError(prepared));
       }
+    }
+    var active = 0;
+    var waiting = [];
+    var closed = false;
+    async function withSlot(name, fn) {
+      if (active < config.concurrency) {
+        active++;
+      } else {
+        stats.queued++;
+        await new Promise((resolve) => waiting.push(resolve));
+      }
+      if (closed) return new Promise(() => {
+      });
+      stats.peakConcurrency = Math.max(stats.peakConcurrency, active);
+      stats[name]++;
+      try {
+        return await fn();
+      } finally {
+        const next = waiting.shift();
+        if (next) next();
+        else active--;
+      }
+    }
+    function closeQueue() {
+      closed = true;
+      waiting.length = 0;
+    }
+    function rejectUnstarted(name, err) {
+      stats[name]++;
+      stats.spawnError++;
+      return Promise.reject(err);
     }
     var CAPTURE_CAP = 32 * 1024 * 1024;
     var ORPHAN_QUIET_MS = 150;
@@ -1047,14 +1092,19 @@ var require_helper = __commonJS({
       } catch (e) {
         return Promise.reject(e);
       }
-      stats.run++;
-      return collect(file, args, opts, "run", timeoutMs);
+      let prepared;
+      try {
+        prepared = prepareCommand(file, args, opts, "run");
+      } catch (e) {
+        return rejectUnstarted("run", e);
+      }
+      return withSlot("run", () => collect(prepared, timeoutMs));
     }
-    function collect(file, args, opts, name, timeoutMs) {
+    function collect(prepared, timeoutMs) {
       return new Promise((resolve, reject) => {
         let child;
         try {
-          child = spawnCommand(file, args, opts, ["ignore", "pipe", "pipe"], name);
+          child = launchPrepared(prepared, ["ignore", "pipe", "pipe"]);
         } catch (e) {
           stats.spawnError++;
           reject(e);
@@ -1136,8 +1186,8 @@ var require_helper = __commonJS({
           if (settled) return;
           release();
           stats.spawnError++;
-          const code = classifySpawnError(e, name, opts && opts.cwd);
-          reject(tagError(new Error(`${name}: cannot start ${file}: ${e.message}`), code));
+          const { name, file } = prepared;
+          reject(tagError(new Error(`${name}: cannot start ${file}: ${e.message}`), classifySpawnError(prepared)));
         });
         child.on("exit", (code) => {
           clearTimeout(deadline);
@@ -1188,17 +1238,14 @@ var require_helper = __commonJS({
       try {
         exe = locatePwsh();
       } catch (e) {
-        stats.pwsh++;
-        stats.spawnError++;
-        return Promise.reject(e);
+        return rejectUnstarted("pwsh", e);
       }
       const encoded = Buffer.from(PWSH_PREAMBLE + script, "utf16le").toString("base64");
       const argv = [exe, ...PWSH_FLAGS, encoded];
       const length = argv.reduce((n, a) => n + a.length + (/[\s"]/.test(a) ? 2 : 0), argv.length - 1);
       if (length > PWSH_MAX_COMMAND_LINE) {
-        stats.pwsh++;
-        stats.spawnError++;
-        return Promise.reject(
+        return rejectUnstarted(
+          "pwsh",
           tagError(
             new RangeError(
               `pwsh: script too long: the encoded command line is ${length} UTF-16 chars, over the ${PWSH_MAX_COMMAND_LINE} limit (about 11,500 script chars); write this logic in JavaScript instead, calling run() for individual commands`
@@ -1213,8 +1260,13 @@ var require_helper = __commonJS({
       } catch (e) {
         return Promise.reject(e);
       }
-      stats.pwsh++;
-      return collect(exe, argv.slice(1), opts, "pwsh", timeoutMs);
+      let prepared;
+      try {
+        prepared = prepareCommand(exe, argv.slice(1), opts, "pwsh");
+      } catch (e) {
+        return rejectUnstarted("pwsh", e);
+      }
+      return withSlot("pwsh", () => collect(prepared, timeoutMs));
     }
     var BASH_FLAGS = ["--noprofile", "--norc"];
     var BASH_NOT_FOUND = "bash: Git Bash not found: searched git.exe on PATH, the GitForWindows registry key and common install paths (install Git for Windows or set AGY_PTC_BASH); System32\\bash.exe (WSL) is never used";
@@ -1230,7 +1282,9 @@ var require_helper = __commonJS({
       if (fs.existsSync(exe) && fs.existsSync(path.join(root, "git-bash.exe")) && !isSystemDir(exe)) return exe;
       return null;
     }
+    var registryRoots = null;
     function registryGitRoots() {
+      if (registryRoots) return registryRoots;
       const path = require("node:path");
       const { spawnSync } = require("node:child_process");
       const reg = path.join(config.systemRoot, "System32", "reg.exe");
@@ -1240,6 +1294,7 @@ var require_helper = __commonJS({
         const m = r.status === 0 && /^\s*InstallPath\s+REG_(?:EXPAND_)?SZ\s+(.+?)\s*$/im.exec(r.stdout || "");
         if (m) roots.push(m[1]);
       }
+      registryRoots = roots;
       return roots;
     }
     function locateBash() {
@@ -1273,7 +1328,7 @@ var require_helper = __commonJS({
           cur = up;
         }
       }
-      const roots = config.gitRegistry ? registryGitRoots() : [];
+      const roots = config.gitRegistry ? [...registryGitRoots()] : [];
       for (const k of ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"]) {
         if (env[k]) roots.push(path.join(env[k], "Git"));
       }
@@ -1292,43 +1347,56 @@ var require_helper = __commonJS({
       const path = require("node:path");
       const crypto = require("node:crypto");
       let exe;
-      let file;
       try {
         exe = locateBash();
       } catch (e) {
-        stats.bash++;
-        stats.spawnError++;
-        return Promise.reject(e);
-      }
-      try {
-        fs.mkdirSync(config.scriptDir, { recursive: true });
-        file = path.join(config.scriptDir, `${process.pid}-${++bashSeq}-${crypto.randomBytes(16).toString("hex")}.sh`);
-        fs.writeFileSync(file, script.replace(/\r\n?/g, "\n"), { flag: "wx" });
-      } catch (e) {
-        stats.bash++;
-        stats.spawnError++;
-        return Promise.reject(tagError(e, "bash_script_io_error"));
+        return rejectUnstarted("bash", e);
       }
       let timeoutMs;
       try {
         timeoutMs = commandTimeout(opts, "bash");
       } catch (e) {
-        try {
-          fs.unlinkSync(file);
-        } catch {
-        }
         return Promise.reject(e);
       }
-      stats.bash++;
-      const bashOpts = { ...opts, env: { ...opts && opts.env, BASH_ENV: null } };
-      return collect(exe, [...BASH_FLAGS, file], bashOpts, "bash", timeoutMs).finally(() => {
+      let file;
+      let prepared;
+      try {
+        file = path.join(config.scriptDir, `${process.pid}-${++bashSeq}-${crypto.randomBytes(16).toString("hex")}.sh`);
+        const bashOpts = { ...opts, env: { ...opts && opts.env, BASH_ENV: null } };
+        prepared = prepareCommand(exe, [...BASH_FLAGS, file], bashOpts, "bash");
+      } catch (e) {
+        return rejectUnstarted("bash", e);
+      }
+      return withSlot("bash", async () => {
         try {
-          fs.unlinkSync(file);
-        } catch {
+          fs.mkdirSync(config.scriptDir, { recursive: true });
+          fs.writeFileSync(file, script.replace(/\r\n?/g, "\n"), { flag: "wx" });
+        } catch (e) {
+          stats.spawnError++;
+          throw tagError(e, "bash_script_io_error");
+        }
+        try {
+          return await collect(prepared, timeoutMs);
+        } finally {
+          try {
+            fs.unlinkSync(file);
+          } catch {
+          }
         }
       });
     }
-    module2.exports = { configure, run, pwsh, bash, spawnCommand, getErrorCode, classifySpawnError, getStats };
+    module2.exports = {
+      configure,
+      run,
+      pwsh,
+      bash,
+      prepareCommand,
+      launchPrepared,
+      closeQueue,
+      getErrorCode,
+      classifySpawnError,
+      getStats
+    };
   }
 });
 
@@ -1354,9 +1422,11 @@ var require_argv = __commonJS({
     "use strict";
     function runArgv2(argv, helper2, result2) {
       const [file, ...args] = argv;
+      let prepared;
       let child;
       try {
-        child = helper2.spawnCommand(file, args, {}, ["ignore", 1, 1], "run");
+        prepared = helper2.prepareCommand(file, args, {}, "run");
+        child = helper2.launchPrepared(prepared, ["ignore", 1, 1]);
       } catch (e) {
         result2.fail(e, helper2.getErrorCode(e) ?? "cmd_spawn_failed");
         return;
@@ -1365,8 +1435,7 @@ var require_argv = __commonJS({
       child.on("error", (e) => {
         if (settled) return;
         settled = true;
-        const code = helper2.classifySpawnError(e, "run", void 0);
-        result2.fail(new Error(`run: cannot start ${file}: ${e.message}`), code);
+        result2.fail(new Error(`run: cannot start ${file}: ${e.message}`), helper2.classifySpawnError(prepared));
       });
       child.on("exit", (code) => {
         if (settled) return;
@@ -1391,6 +1460,7 @@ result.init(payload);
 function bootstrap() {
   try {
     installConsole();
+    const limit = payload.helperConcurrency;
     helper.configure({
       nodeOptions: payload.nodeOptions ?? null,
       pwshOverride: process.env.AGY_PTC_PWSH || null,
@@ -1398,7 +1468,8 @@ function bootstrap() {
       gitRegistry: !process.env.AGY_PTC_TEST_NO_GIT_REGISTRY,
       scriptDir: payload.scriptDir ?? null,
       // taskkill.exe 所在的系统目录同样在程序运行前取一次
-      systemRoot: process.env.SystemRoot || "C:\\Windows"
+      systemRoot: process.env.SystemRoot || "C:\\Windows",
+      ...Number.isInteger(limit) && limit > 0 && { concurrency: limit }
     });
     process.on("uncaughtException", (err) => result.fail(err, helper.getErrorCode(err) ?? "unattributed_uncaught"));
     process.on(
@@ -1420,6 +1491,7 @@ function bootstrap() {
 function runCode(code) {
   try {
     result.setStatsProvider(helper.getStats);
+    result.setCommitHook(helper.closeQueue);
     installGlobals(helper);
     let explicitExit = false;
     const originalExit = process.exit;

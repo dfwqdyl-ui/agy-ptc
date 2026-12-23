@@ -215,6 +215,7 @@ agy-ptc stats [--days <1..=3650> | --all] [--defects] [--limit <1..=10000>] [--b
 | `AGY_PTC_BASH` | 覆写 Git Bash `bash.exe` 路径 | 从 `git.exe` 所在目录、注册表及常见路径查找（拒绝 System32/WSL） |
 | `AGY_PTC_RUNTIME` | 覆写运行时单文件路径 | 使用 `agy-ptc.exe` 同目录下的 `agy-ptc-runtime.cjs` |
 | `AGY_PTC_MAX_CONCURRENCY` | 同时运行的程序数上限（钳制到 `1–16`） | `4` |
+| `AGY_PTC_HELPER_CONCURRENCY` | 单次 `run_code` 内同时运行的 `run()`/`pwsh()`/`bash()` 命令数上限，超出的按先后排队（钳制到 `1–32`） | `8` |
 | `AGY_PTC_STATS` | 调用统计写盘与清理开关（设为 `0`/`false`/`off` 关闭；不影响 `agy-ptc stats` 读历史） | 开启 |
 | `AGY_PTC_STATS_DIR` | 覆写统计日志目录路径（仅限本机卷，拒绝重解析点/UNC） | `%LOCALAPPDATA%\agy-ptc\stats` |
 | `AGY_PTC_STATS_CAPTURE_CONTEXT` | 异常上下文摘要捕获调试开关（设为 `1`/`true`/`on` 开启；开启后不再承诺零敏感内容） | 关闭 |

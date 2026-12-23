@@ -20,27 +20,42 @@ fn readme_numbers_match_constants() {
     }
 }
 
-/// 并发的默认值和上限写在环境变量表的同一行里，按单元格分开找，免得默认值碰巧等于上限旁的数字。
-#[test]
-fn readme_concurrency_row_matches_constants() {
+/// 断言双语 README 环境变量表里 `var` 那一行：说明单元格含上限、默认值单元格含默认值。
+/// 按单元格分开找，免得默认值碰巧等于上限旁的数字。
+fn assert_env_row(var: &str, (cap_name, cap): (&str, usize), (default_name, default): (&str, usize)) {
     for doc in ["README.md", "README.zh-CN.md"] {
         let readme = read(doc);
         let row = readme
             .lines()
-            .find(|l| l.starts_with(&format!("| `{MAX_CONCURRENCY}`")))
-            .unwrap_or_else(|| panic!("{doc} 里没有 AGY_PTC_MAX_CONCURRENCY 的表格行"));
+            .find(|l| l.starts_with(&format!("| `{var}`")))
+            .unwrap_or_else(|| panic!("{doc} 里没有 {var} 的表格行"));
         let cells: Vec<&str> = row.split('|').map(str::trim).collect();
-        let (desc, default) = (cells[2], cells[3]);
-        for (cell, name, value) in [
-            (desc, "config::CONCURRENCY_CAP", CONCURRENCY_CAP),
-            (default, "config::DEFAULT_CONCURRENCY", DEFAULT_CONCURRENCY),
-        ] {
+        for (cell, name, value) in [(cells[2], cap_name, cap), (cells[3], default_name, default)] {
             assert!(
                 doc_facts::has_number(cell, &value.to_string(), ""),
-                "{doc} 的 {MAX_CONCURRENCY} 表格行里找不到 {value}（常量 {name}，在 src/config.rs）：{row}"
+                "{doc} 的 {var} 表格行里找不到 {value}（常量 {name}，在 src/config.rs）：{row}"
             );
         }
     }
+}
+
+#[test]
+fn readme_concurrency_row_matches_constants() {
+    assert_env_row(
+        MAX_CONCURRENCY,
+        ("config::CONCURRENCY_CAP", CONCURRENCY_CAP),
+        ("config::DEFAULT_CONCURRENCY", DEFAULT_CONCURRENCY),
+    );
+}
+
+#[test]
+fn readme_helper_concurrency_row_matches_constants() {
+    assert_eq!((HELPER_CONCURRENCY_CAP, DEFAULT_HELPER_CONCURRENCY), (32, 8));
+    assert_env_row(
+        HELPER_CONCURRENCY,
+        ("config::HELPER_CONCURRENCY_CAP", HELPER_CONCURRENCY_CAP),
+        ("config::DEFAULT_HELPER_CONCURRENCY", DEFAULT_HELPER_CONCURRENCY),
+    );
 }
 
 /// `src/config.rs` 里登记的变量：(常量名, 变量名)。直接解析源码里的 `pub const X: &str = "AGY_PTC_…";`，不另抄清单。

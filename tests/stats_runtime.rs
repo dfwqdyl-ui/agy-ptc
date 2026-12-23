@@ -688,7 +688,7 @@ fn pwsh_bash_counts(rec: &Value) -> (u64, u64, u64) {
 }
 
 /// `pwsh()`/`bash()` 多个错误并存时的报错优先级与 main 一致（定位失败先于 `timeoutMs` 校验）；
-/// 只有 `timeoutMs` 单一错误时仍是同步参数错：不计启动数、不计 `spawn_error`，bash 已写出的临时脚本被删除。
+/// 只有 `timeoutMs` 单一错误时仍是同步参数错：不计启动数、不计 `spawn_error`，bash 不写临时脚本。
 #[test]
 fn pwsh_bash_locate_failure_outranks_invalid_timeout_and_single_timeout_error_stays_uncounted() {
     let root = temp_root("stats-rt-helper-priority");
@@ -739,12 +739,9 @@ fn pwsh_bash_locate_failure_outranks_invalid_timeout_and_single_timeout_error_st
     let (t, e) = c.run_code("await bash('1', { timeoutMs: -1 });");
     assert!(e && t.contains("bash: timeoutMs must be a positive number of milliseconds"), "{t}");
     assert!(c.shutdown_graceful(Duration::from_secs(5)).1);
-    // 目录必须存在（bash 用例已写出过临时脚本），否则残留检查会空转
-    let leftovers: Vec<_> = fs::read_dir(scripts_root.join("bash-scripts"))
-        .expect("bash-scripts dir must exist under AGY_PTC_TEST_TEMP_DIR")
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .collect();
-    assert!(leftovers.is_empty(), "invalid timeoutMs must not leave a temp script behind: {leftovers:?}");
+    // timeoutMs 校验先于写临时脚本：脚本目录根本不会建；runs 目录存在说明服务端确实用了这个临时根，检查没有空转
+    assert!(scripts_root.join("runs").is_dir(), "server must use AGY_PTC_TEST_TEMP_DIR");
+    assert!(!scripts_root.join("bash-scripts").exists(), "invalid timeoutMs must not write a temp script");
 
     let recs = read_jsonl_records(&stats_dir);
     assert_eq!(recs.len(), 4, "{recs:#?}");

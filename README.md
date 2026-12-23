@@ -215,6 +215,7 @@ Official runtime configuration variables (all optional):
 | `AGY_PTC_BASH` | Override path to Git Bash `bash.exe` | Resolve via `git.exe`, registry, and common paths (rejects System32/WSL) |
 | `AGY_PTC_RUNTIME` | Override path to runtime bundle | `agy-ptc-runtime.cjs` beside `agy-ptc.exe` |
 | `AGY_PTC_MAX_CONCURRENCY` | Max concurrent executions (clamped to `1–16`) | `4` |
+| `AGY_PTC_HELPER_CONCURRENCY` | Max concurrent `run()`/`pwsh()`/`bash()` commands inside one `run_code` call; extra calls queue in FIFO order (clamped to `1–32`) | `8` |
 | `AGY_PTC_STATS` | Stats write/cleanup switch (`0`/`false`/`off` disables; CLI reads unaffected) | Enabled |
 | `AGY_PTC_STATS_DIR` | Override stats log directory (local volume only; rejects reparse points/UNC) | `%LOCALAPPDATA%\agy-ptc\stats` |
 | `AGY_PTC_STATS_CAPTURE_CONTEXT` | Debug switch to capture truncated failure context (`1`/`true`/`on`; disables zero-sensitive guarantee) | Disabled |

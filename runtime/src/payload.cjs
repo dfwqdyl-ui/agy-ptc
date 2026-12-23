@@ -8,6 +8,7 @@
 //   nodeOptions 宿主环境里 NODE_OPTIONS 的原值（监管进程已从 Node 环境里移除它）；没有时为 null。
 //               helper 把它还给自己启动的命令
 //   scriptDir   （仅 'code'）bash() 临时脚本目录：<agy-ptc 临时根>\bash-scripts（启动清理删除其中所有过期的直接文件）
+//   helperConcurrency （仅 'code'）run()/pwsh()/bash() 的并发上限；缺失或不是正整数时按 8
 'use strict';
 const fs = require('node:fs');
 

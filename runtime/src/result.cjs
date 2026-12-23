@@ -29,6 +29,7 @@ let paths = null;
 let metaWritten = false;
 let unclean = false;
 let statsProvider = null;
+let commitHook = null;
 
 function init(payload) {
   paths = { meta: payload.metaPath, ret: payload.returnPath };
@@ -39,6 +40,11 @@ function setStatsProvider(fn) {
   statsProvider = fn;
 }
 
+/** 仅 run_code 模式：结果提交（元数据只写一次的那一刻）时调用，让 helper 停止启动新命令。 */
+function setCommitHook(fn) {
+  commitHook = fn;
+}
+
 /** 单条命令超时：本次执行不干净（元数据写出后才到点的超时不再记录：程序已结束，spec 1.3）。 */
 function markUnclean() {
   unclean = true;
@@ -47,6 +53,7 @@ function markUnclean() {
 function writeMeta(meta) {
   if (metaWritten) return false; // 元数据只写一次：先写的状态不会被后面的回调覆盖
   metaWritten = true;
+  if (commitHook) commitHook();
   const stats = statsProvider ? statsProvider() : undefined;
   const all = {
     runtimeVersion: RUNTIME_VERSION,
@@ -147,4 +154,4 @@ function unfinished() {
   exitAfterFlush(1);
 }
 
-module.exports = { init, setStatsProvider, complete, fail, exited, unfinished, markUnclean };
+module.exports = { init, setStatsProvider, setCommitHook, complete, fail, exited, unfinished, markUnclean };

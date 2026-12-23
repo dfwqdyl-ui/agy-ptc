@@ -105,11 +105,27 @@ const CONCURRENCY_CAP: usize = 16;
 
 /// 同时运行的程序数上限：正式值（缺省或非法时取 4）钳到 1 和硬上限之间。
 pub fn max_concurrency() -> usize {
-    let cap = var(TEST_MAX_CONCURRENCY_CAP)
-        .and_then(|v| v.trim().parse().ok())
-        .map_or(CONCURRENCY_CAP, |c: usize| c.min(CONCURRENCY_CAP));
-    let n = var(MAX_CONCURRENCY).and_then(|v| v.trim().parse().ok()).unwrap_or(DEFAULT_CONCURRENCY);
-    n.min(cap).max(1)
+    clamped_count(MAX_CONCURRENCY, DEFAULT_CONCURRENCY, TEST_MAX_CONCURRENCY_CAP, CONCURRENCY_CAP)
+}
+
+/// 正式：单次 run_code 内同时运行的 run()/pwsh()/bash() 命令数上限，超出的按先后排队。默认 8，钳到 1–32。
+pub const HELPER_CONCURRENCY: &str = "AGY_PTC_HELPER_CONCURRENCY";
+/// 测试专用：把命令并发硬上限 32 调小（只能调小）。
+pub const TEST_HELPER_CONCURRENCY_CAP: &str = "AGY_PTC_TEST_HELPER_CONCURRENCY_CAP";
+
+pub const DEFAULT_HELPER_CONCURRENCY: usize = 8;
+const HELPER_CONCURRENCY_CAP: usize = 32;
+
+/// 单次 run_code 内命令的并发上限，经负载交给运行时。
+pub fn helper_concurrency() -> usize {
+    clamped_count(HELPER_CONCURRENCY, DEFAULT_HELPER_CONCURRENCY, TEST_HELPER_CONCURRENCY_CAP, HELPER_CONCURRENCY_CAP)
+}
+
+/// 读一个数量上限：缺省或非法时取 `default`，再钳到 1 和硬上限之间；硬上限 `cap` 只能被测试变量调小。
+fn clamped_count(name: &str, default: usize, cap_name: &str, cap: usize) -> usize {
+    let parse = |n: &str| var(n).and_then(|v| v.trim().parse::<usize>().ok());
+    let cap = parse(cap_name).map_or(cap, |c| c.min(cap));
+    parse(name).unwrap_or(default).min(cap).max(1)
 }
 
 /// 落盘文件、返回值的硬上限（spec 1.2、1.3、1.5）。截断标记里的 `N MiB` 也取自它（报名义上限，不是测试调小后的生效上限）。

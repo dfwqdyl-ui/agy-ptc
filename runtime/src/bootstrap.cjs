@@ -15,6 +15,7 @@ function bootstrap() {
   // 进入用户代码/子命令前的运行时受控初始化：异常一律归为 runtime_internal_error
   try {
     installConsole();
+    const limit = payload.helperConcurrency;
     // AGY_PTC_PWSH、AGY_PTC_BASH、AGY_PTC_TEST_NO_GIT_REGISTRY 在程序运行前读一次（登记在 src/config.rs）：
     // 程序改 process.env 不影响定位
     helper.configure({
@@ -25,6 +26,7 @@ function bootstrap() {
       scriptDir: payload.scriptDir ?? null,
       // taskkill.exe 所在的系统目录同样在程序运行前取一次
       systemRoot: process.env.SystemRoot || 'C:\\Windows',
+      ...(Number.isInteger(limit) && limit > 0 && { concurrency: limit }),
     });
 
     // 未捕获异常和未处理拒绝都转成带行号的错误结果（元数据只写一次，先到先得）
@@ -49,6 +51,7 @@ function bootstrap() {
 function runCode(code) {
   try {
     result.setStatsProvider(helper.getStats);
+    result.setCommitHook(helper.closeQueue);
     installGlobals(helper);
 
     // 包装 process.exit：先置"显式退出"标志再真正退出；exit 事件里按标志写元数据（正常完成 + 退出码）。

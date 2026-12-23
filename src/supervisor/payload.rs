@@ -69,7 +69,7 @@ impl Drop for RunDir {
 }
 
 /// 按任务生成负载。`run` 工具的 argv 由引导脚本以与 `run()` 相同的逻辑直启，输出直通 Node 的 stdout；
-/// `scriptDir` 只在 code 任务里出现。
+/// `scriptDir` 与 `helperConcurrency` 只在 code 任务里出现。
 pub fn payload(task: &Task, run: &RunDir, node_options: Option<&str>) -> Vec<u8> {
     let mut v = json!({
         "metaPath": path_str(&run.meta_path()),
@@ -81,6 +81,7 @@ pub fn payload(task: &Task, run: &RunDir, node_options: Option<&str>) -> Vec<u8>
             v["kind"] = json!("code");
             v["code"] = json!(code);
             v["scriptDir"] = json!(path_str(&config::script_dir()));
+            v["helperConcurrency"] = json!(config::helper_concurrency());
         }
         Task::Argv(argv) => {
             v["kind"] = json!("argv");
@@ -215,7 +216,7 @@ mod tests {
         serde_json::from_slice(&bytes).unwrap()
     }
 
-    /// 锁住负载 JSON 的字段与取值：与 runtime/src/payload.cjs 的约定一致，`scriptDir` 只在 code 时出现。
+    /// 锁住负载 JSON 的字段与取值：与 runtime/src/payload.cjs 的约定一致，`scriptDir`、`helperConcurrency` 只在 code 时出现。
     #[test]
     fn payload_fields_match_runtime_contract() {
         // 不建真实目录；ManuallyDrop 让析构不去删这个路径
@@ -228,7 +229,7 @@ mod tests {
         assert_eq!(
             code,
             json!({ "kind": "code", "code": "return 1", "metaPath": meta, "returnPath": ret,
-                    "nodeOptions": "--x", "scriptDir": script })
+                    "nodeOptions": "--x", "scriptDir": script, "helperConcurrency": config::helper_concurrency() })
         );
 
         let argv = parse(payload(&Task::Argv(vec!["rg".into(), "-n".into()]), &run, None));

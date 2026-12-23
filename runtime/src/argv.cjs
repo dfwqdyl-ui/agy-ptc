@@ -1,4 +1,4 @@
-// argv 类型的负载（run 工具）：用与 run() 相同的 spawnCommand 启动命令，spec 实现决策 1.3。
+// argv 类型的负载（run 工具）：用与 run() 相同的 prepareCommand、launchPrepared 启动命令，不经并发队列，spec 实现决策 1.3。
 // - 命令的 stdout 和 stderr 都直接接到 Node 自己的 fd 1 上：按到达顺序合并，不经 Node 缓存，
 //   整段超时被强杀时已输出的内容都已在监管进程手里。
 // - 命令退出：元数据记为正常完成并记录退出码（result.exited）；非零码由监管进程渲染成 [exit N]。
@@ -8,9 +8,11 @@
 
 function runArgv(argv, helper, result) {
   const [file, ...args] = argv;
+  let prepared;
   let child;
   try {
-    child = helper.spawnCommand(file, args, {}, ['ignore', 1, 1], 'run');
+    prepared = helper.prepareCommand(file, args, {}, 'run');
+    child = helper.launchPrepared(prepared, ['ignore', 1, 1]);
   } catch (e) {
     result.fail(e, helper.getErrorCode(e) ?? 'cmd_spawn_failed');
     return;
@@ -20,8 +22,7 @@ function runArgv(argv, helper, result) {
   child.on('error', (e) => {
     if (settled) return;
     settled = true;
-    const code = helper.classifySpawnError(e, 'run', undefined);
-    result.fail(new Error(`run: cannot start ${file}: ${e.message}`), code);
+    result.fail(new Error(`run: cannot start ${file}: ${e.message}`), helper.classifySpawnError(prepared));
   });
   child.on('exit', (code) => {
     if (settled) return;

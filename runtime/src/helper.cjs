@@ -8,6 +8,8 @@
 //   结果为 timedOut: true、code: null。
 // - 输出（ticket 04）：stdout+stderr 合计采集上限 32 MiB，超出照样读走丢弃并置 truncated；
 //   每路整段合法 UTF-8 按 UTF-8，否则按 GB18030；子进程退出后按孤儿管道规则（静默 150 ms，最多 1 s）断开读端。
+// - 并发：run()/pwsh()/bash() 共享一个先进先出的队列（withSlot）。校验、命令解析、cwd 和环境在调用时就定下来
+//   （prepareCommand），拿到槽位后才启动（launchPrepared）；结果提交后不再启动任何命令（closeQueue）。
 'use strict';
 const crossSpawn = require('cross-spawn');
 
@@ -24,6 +26,8 @@ const stats = {
   timedOut: 0,
   truncated: 0,
   helperBytes: 0,
+  queued: 0, // 进过等待队列的命令数
+  peakConcurrency: 0, // 同时占用槽位数的最大值
 };
 
 function getStats() {
@@ -47,11 +51,9 @@ function isExistingDir(dir) {
   }
 }
 
-/** 按显式 opts.cwd 与目标细分启动失败码。 */
-function classifySpawnError(_err, name, optsCwd) {
-  if (optsCwd !== undefined && optsCwd !== null && !isExistingDir(String(optsCwd))) {
-    return 'helper_cwd_not_found';
-  }
+/** 按目标细分启动失败码；cwd 不存在只在调用方显式给了 opts.cwd 时判定，用准备时冻结的绝对路径。 */
+function classifySpawnError({ name, cwd, explicitCwd }) {
+  if (explicitCwd && !isExistingDir(cwd)) return 'helper_cwd_not_found';
   if (name === 'pwsh') return 'pwsh_spawn_failed';
   if (name === 'bash') return 'bash_spawn_failed';
   // 其余未知异步/同步启动失败（含 EACCES、缺失 DLL 的 ENOENT、损坏可执行文件的 UNKNOWN 等）保守归 cmd_spawn_failed
@@ -65,6 +67,7 @@ let config = {
   gitRegistry: true,
   scriptDir: null,
   systemRoot: 'C:\\Windows',
+  concurrency: 8, // 负载没给有效值时的回退
 };
 
 /** 由引导脚本按负载配置一次。 */
@@ -101,8 +104,11 @@ function childEnv(overrides) {
 
 const CMD_MAX_COMMAND_LINE = 8191;
 
-/** 启动命令；返回 ChildProcess。启动参数有问题时同步抛出带清楚消息的 Error。 */
-function spawnCommand(file, args, opts, stdio, name = 'run') {
+/**
+ * 校验并解析命令，冻结参数、环境和绝对 cwd，之后调用方改什么都不影响它；不启动。参数有问题时同步抛出带清楚消息的 Error。
+ * 返回值交给 launchPrepared，也可交给 classifySpawnError。
+ */
+function prepareCommand(file, args, opts, name = 'run') {
   if (typeof file !== 'string' || file === '') {
     throw tagError(new TypeError('run: the executable must be a non-empty string'), 'helper_invalid_args');
   }
@@ -110,8 +116,10 @@ function spawnCommand(file, args, opts, stdio, name = 'run') {
   if (!Array.isArray(args)) throw tagError(new TypeError('run: args must be an array of strings'), 'helper_invalid_args');
   args = args.map(String);
   opts = opts || {};
-  const options = { stdio, windowsHide: true, env: childEnv(opts.env) };
-  if (opts.cwd !== undefined && opts.cwd !== null) options.cwd = String(opts.cwd);
+  const explicitCwd = opts.cwd !== undefined && opts.cwd !== null;
+  const cwd = explicitCwd ? require('node:path').resolve(process.cwd(), String(opts.cwd)) : process.cwd();
+  const options = { windowsHide: true, env: childEnv(opts.env), cwd };
+  const target = { file, name, cwd, explicitCwd };
   let parsed;
   try {
     // 依赖 cross-spawn 7.1.2 的内部 API：_parse（lib/parse.js）按子进程的 PATH/PATHEXT/cwd 解析命令，
@@ -126,7 +134,7 @@ function spawnCommand(file, args, opts, stdio, name = 'run') {
         'cmd_newline_in_args',
       );
     }
-    throw tagError(e, classifySpawnError(e, name, options.cwd));
+    throw tagError(e, classifySpawnError(target));
   }
   // 命令直启、不起 shell：解析不到可执行文件时直接按启动失败报错，不像 cross-spawn 那样交给 cmd.exe 再判 ENOENT
   // （否则 cmd 的 "is not recognized" 提示会先输出，dir 这类内建命令以 1 退出也会被误报成启动失败）
@@ -137,7 +145,7 @@ function spawnCommand(file, args, opts, stdio, name = 'run') {
     );
     err.code = 'ENOENT';
     const code =
-      options.cwd !== undefined && !isExistingDir(options.cwd)
+      explicitCwd && !isExistingDir(cwd)
         ? 'helper_cwd_not_found'
         : name === 'pwsh'
           ? 'pwsh_spawn_failed'
@@ -175,11 +183,59 @@ function spawnCommand(file, args, opts, stdio, name = 'run') {
     }
   }
   const command = viaShell ? parsed.command : parsed.file;
+  return { ...target, command, args: parsed.args, options: parsed.options };
+}
+
+/** 启动准备好的命令；返回 ChildProcess。 */
+function launchPrepared(prepared, stdio) {
   try {
-    return require('node:child_process').spawn(command, parsed.args, parsed.options);
+    return require('node:child_process').spawn(prepared.command, prepared.args, { ...prepared.options, stdio });
   } catch (e) {
-    throw tagError(e, classifySpawnError(e, name, options.cwd));
+    throw tagError(e, classifySpawnError(prepared));
   }
+}
+
+let active = 0;
+const waiting = [];
+let closed = false;
+
+/**
+ * 占一个并发槽位执行 fn，fn 结束（含失败）后归还；没有空槽时按先后排队。启动数在这里计。
+ * 有空槽时同步执行 fn。结果提交后返回的 Promise 永远不结束，也不拒绝：
+ * 拒绝会在等 stdout 刷出期间变成 unhandledRejection。
+ */
+async function withSlot(name, fn) {
+  if (active < config.concurrency) {
+    active++;
+  } else {
+    stats.queued++;
+    // 前一条命令结束时直接把槽位转交过来，active 不变，后提交的命令插不了队
+    await new Promise((resolve) => waiting.push(resolve));
+  }
+  // 槽位转交到这里隔着微任务，期间可能已提交结果
+  if (closed) return new Promise(() => {});
+  stats.peakConcurrency = Math.max(stats.peakConcurrency, active);
+  stats[name]++;
+  try {
+    return await fn();
+  } finally {
+    const next = waiting.shift();
+    if (next) next();
+    else active--;
+  }
+}
+
+/** 结果已提交：清空等待队列，不再启动任何命令。 */
+function closeQueue() {
+  closed = true;
+  waiting.length = 0;
+}
+
+/** 排队之前就失败（定位、超长、解析）：计入启动数和 spawnError 后拒绝。 */
+function rejectUnstarted(name, err) {
+  stats[name]++;
+  stats.spawnError++;
+  return Promise.reject(err);
 }
 
 const CAPTURE_CAP = 32 * 1024 * 1024;
@@ -285,16 +341,21 @@ function run(file, args, opts) {
   } catch (e) {
     return Promise.reject(e);
   }
-  stats.run++;
-  return collect(file, args, opts, 'run', timeoutMs);
+  let prepared;
+  try {
+    prepared = prepareCommand(file, args, opts, 'run');
+  } catch (e) {
+    return rejectUnstarted('run', e);
+  }
+  return withSlot('run', () => collect(prepared, timeoutMs));
 }
 
-/** 启动并采集输出；run()、pwsh()、bash() 共用。 */
-function collect(file, args, opts, name, timeoutMs) {
+/** 启动并采集输出；run()、pwsh()、bash() 共用，在槽位内调用。timeoutMs 从启动成功后起算。 */
+function collect(prepared, timeoutMs) {
   return new Promise((resolve, reject) => {
     let child;
     try {
-      child = spawnCommand(file, args, opts, ['ignore', 'pipe', 'pipe'], name);
+      child = launchPrepared(prepared, ['ignore', 'pipe', 'pipe']);
     } catch (e) {
       stats.spawnError++;
       reject(e);
@@ -386,8 +447,8 @@ function collect(file, args, opts, name, timeoutMs) {
       if (settled) return;
       release();
       stats.spawnError++;
-      const code = classifySpawnError(e, name, opts && opts.cwd);
-      reject(tagError(new Error(`${name}: cannot start ${file}: ${e.message}`), code));
+      const { name, file } = prepared;
+      reject(tagError(new Error(`${name}: cannot start ${file}: ${e.message}`), classifySpawnError(prepared)));
     });
     child.on('exit', (code) => {
       clearTimeout(deadline);
@@ -450,18 +511,15 @@ function pwsh(script, opts) {
   try {
     exe = locatePwsh();
   } catch (e) {
-    stats.pwsh++;
-    stats.spawnError++;
-    return Promise.reject(e);
+    return rejectUnstarted('pwsh', e);
   }
   const encoded = Buffer.from(PWSH_PREAMBLE + script, 'utf16le').toString('base64');
   const argv = [exe, ...PWSH_FLAGS, encoded];
   // 与 libuv 拼命令行的方式一致：含空白的参数加一对引号（Windows 路径里不会有引号）
   const length = argv.reduce((n, a) => n + a.length + (/[\s"]/.test(a) ? 2 : 0), argv.length - 1);
   if (length > PWSH_MAX_COMMAND_LINE) {
-    stats.pwsh++;
-    stats.spawnError++;
-    return Promise.reject(
+    return rejectUnstarted(
+      'pwsh',
       tagError(
         new RangeError(
           `pwsh: script too long: the encoded command line is ${length} UTF-16 chars, over the ${PWSH_MAX_COMMAND_LINE} limit ` +
@@ -477,8 +535,13 @@ function pwsh(script, opts) {
   } catch (e) {
     return Promise.reject(e);
   }
-  stats.pwsh++;
-  return collect(exe, argv.slice(1), opts, 'pwsh', timeoutMs);
+  let prepared;
+  try {
+    prepared = prepareCommand(exe, argv.slice(1), opts, 'pwsh');
+  } catch (e) {
+    return rejectUnstarted('pwsh', e);
+  }
+  return withSlot('pwsh', () => collect(prepared, timeoutMs));
 }
 
 // bash(script, opts?)：路由到 Git for Windows 的 bin\bash.exe，以 --noprofile --norc 执行临时脚本文件。
@@ -507,7 +570,11 @@ function gitRootBash(root) {
   return null;
 }
 
+let registryRoots = null;
+
+/** 注册表里登记的 Git 安装根；查询要派生 reg.exe，结果只查一次。 */
 function registryGitRoots() {
+  if (registryRoots) return registryRoots;
   const path = require('node:path');
   const { spawnSync } = require('node:child_process');
   const reg = path.join(config.systemRoot, 'System32', 'reg.exe');
@@ -517,6 +584,7 @@ function registryGitRoots() {
     const m = r.status === 0 && /^\s*InstallPath\s+REG_(?:EXPAND_)?SZ\s+(.+?)\s*$/im.exec(r.stdout || '');
     if (m) roots.push(m[1]);
   }
+  registryRoots = roots;
   return roots;
 }
 
@@ -551,7 +619,7 @@ function locateBash() {
       cur = up;
     }
   }
-  const roots = config.gitRegistry ? registryGitRoots() : [];
+  const roots = config.gitRegistry ? [...registryGitRoots()] : [];
   for (const k of ['ProgramFiles', 'ProgramW6432', 'ProgramFiles(x86)']) {
     if (env[k]) roots.push(path.join(env[k], 'Git'));
   }
@@ -567,47 +635,63 @@ function bash(script, opts) {
   if (typeof script !== 'string') {
     return Promise.reject(tagError(new TypeError('bash: script must be a string'), 'helper_invalid_args'));
   }
-  // 多个错误并存时的报错优先级与 main 一致：定位 bash → 写临时脚本 → timeoutMs；
-  // timeoutMs 非法作为同步参数校验不计入启动数，已写出的临时脚本随即删除
+  // 多个错误并存时的报错优先级：定位 bash → timeoutMs → 拿到槽位后写临时脚本；
+  // timeoutMs 非法作为同步参数校验不计入启动数
   const fs = require('node:fs');
   const path = require('node:path');
   const crypto = require('node:crypto');
   let exe;
-  let file;
   try {
     exe = locateBash();
   } catch (e) {
-    stats.bash++;
-    stats.spawnError++;
-    return Promise.reject(e);
-  }
-  try {
-    fs.mkdirSync(config.scriptDir, { recursive: true });
-    file = path.join(config.scriptDir, `${process.pid}-${++bashSeq}-${crypto.randomBytes(16).toString('hex')}.sh`);
-    fs.writeFileSync(file, script.replace(/\r\n?/g, '\n'), { flag: 'wx' });
-  } catch (e) {
-    stats.bash++;
-    stats.spawnError++;
-    return Promise.reject(tagError(e, 'bash_script_io_error'));
+    return rejectUnstarted('bash', e);
   }
   let timeoutMs;
   try {
     timeoutMs = commandTimeout(opts, 'bash');
   } catch (e) {
-    try {
-      fs.unlinkSync(file);
-    } catch {}
     return Promise.reject(e);
   }
-  stats.bash++;
-  // 非交互 bash 只 source BASH_ENV（--norc 管不到它）：从子进程环境里移除，覆写里给了也一样；
-  // ENV 仅在 sh 兼容模式（POSIX）下生效，保留用户传入的值。
-  const bashOpts = { ...opts, env: { ...(opts && opts.env), BASH_ENV: null } };
-  return collect(exe, [...BASH_FLAGS, file], bashOpts, 'bash', timeoutMs).finally(() => {
+  let file;
+  let prepared;
+  try {
+    // 这里只定路径，拿到槽位才建目录、写文件
+    file = path.join(config.scriptDir, `${process.pid}-${++bashSeq}-${crypto.randomBytes(16).toString('hex')}.sh`);
+    // 非交互 bash 只 source BASH_ENV（--norc 管不到它）：从子进程环境里移除，覆写里给了也一样；
+    // ENV 仅在 sh 兼容模式（POSIX）下生效，保留用户传入的值。
+    const bashOpts = { ...opts, env: { ...(opts && opts.env), BASH_ENV: null } };
+    prepared = prepareCommand(exe, [...BASH_FLAGS, file], bashOpts, 'bash');
+  } catch (e) {
+    return rejectUnstarted('bash', e);
+  }
+  return withSlot('bash', async () => {
     try {
-      fs.unlinkSync(file);
-    } catch {}
+      fs.mkdirSync(config.scriptDir, { recursive: true });
+      fs.writeFileSync(file, script.replace(/\r\n?/g, '\n'), { flag: 'wx' });
+    } catch (e) {
+      stats.spawnError++;
+      throw tagError(e, 'bash_script_io_error');
+    }
+    try {
+      return await collect(prepared, timeoutMs);
+    } finally {
+      // 先删脚本，再由 withSlot 归还槽位
+      try {
+        fs.unlinkSync(file);
+      } catch {}
+    }
   });
 }
 
-module.exports = { configure, run, pwsh, bash, spawnCommand, getErrorCode, classifySpawnError, getStats };
+module.exports = {
+  configure,
+  run,
+  pwsh,
+  bash,
+  prepareCommand,
+  launchPrepared,
+  closeQueue,
+  getErrorCode,
+  classifySpawnError,
+  getStats,
+};
