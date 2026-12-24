@@ -46,16 +46,24 @@ The Rust supervisor follows a strict four-layer unidirectional module architectu
 
 ## Performance Benchmark
 
-Measured on Release build (`agy-ptc 0.1.0`, Node `v24.21.0`, PowerShell `7.6.11`, `git version 2.56.1.windows.1`, Windows 11 x64 `10.0.26300`, AMD Ryzen 9 3950X, 10 measured samples + 2 warmups; see [docs/benchmark.md](docs/benchmark.md)):
+PTC's advantage is **speed and fewer round trips**, not smaller output: a shell command that filters the same way returns about the same number of bytes.
 
-| Scenario | Native Calls | PTC Calls | Native P50 / P95 | PTC P50 / P95 | Speedup | Native Bytes | PTC Bytes | Context Reduction |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| S1 Single command (`git status --short`) | 1 | 1 | `389.5` / `408.3 ms` | `135.8` / `141.3 ms` | **2.87x** | `0 B` | `11 B` | `0.0%` |
-| S2 Multi-command batch (5 independent checks) | 5 | 1 | `1993.1` / `2153.8 ms` | `199.0` / `210.9 ms` | **10.01x** | `557 B` | `597 B` | `-7.2%` |
-| S3 Large output filtering (400 KB log → summary & `ERROR` lines) | 1 | 1 | `380.7` / `393.7 ms` | `70.2` / `72.6 ms` | **5.42x** | `409,691 B` | `549 B` | **99.9%** |
-| S4 Budget guard & spill (100 KB text) | 1 | 1 | `384.5` / `407.1 ms` | `131.1` / `136.8 ms` | **2.93x** | `102,411 B` | `8,798 B` | **91.4%** |
+- **5 calls become 1** (S2): **2.6x** faster than one parallel `pwsh` call doing the same work, and 9.2x faster than five separate calls.
+- **Filtering a 400 KB log** (S3): **4.3x** faster than `pwsh` with the same filter.
 
-- In `agy-ptc doctor` (this machine, median of 3): direct `argv git --version` took `71 ms` vs cold `pwsh` `420 ms` (**5.9x** faster).
+Measured on Release build (`agy-ptc 0.2.0`, Node `v24.21.0`, PowerShell `7.6.11`, `git version 2.56.1.windows.1`, Windows 11 x64 `10.0.26300`, AMD Ryzen 9 3950X, 10 measured samples + 2 warmups; times are P50, and P95 is in [docs/benchmark.md](docs/benchmark.md)):
+
+| Scenario | Calls (native → PTC) | Native `pwsh` | Single `pwsh`, same work | PTC | vs native | vs single `pwsh` | Bytes reaching the model (native / single `pwsh` / PTC) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| S1 Single command (`git status --short`) | 1 → 1 | `429 ms` | – | `148 ms` | 2.9x | – | `0` / – / `11` |
+| S2 Multi-command batch (5 independent checks) | 5 → 1 | `2,210 ms` | `631 ms` | `241 ms` | 9.2x | **2.6x** | `557` / `602` / `597` |
+| S3 Large output filtering (400 KB log → summary & `ERROR` lines) | 1 → 1 | `423 ms` | `341 ms` | `80 ms` | 5.3x | **4.3x** | `10,240`[^cap] / `555` / `549` |
+| S4 Budget guard & spill (100 KB text) | 1 → 1 | `417 ms` | – | `154 ms` | 2.7x | – | `10,240`[^cap] / – / `8,798` |
+
+[^cap]: Antigravity truncates native command output to about 10,240 bytes before the model sees it (measured from session transcripts in 2026-12; the host may change this). Raw output is 409,691 bytes in S3 and 102,411 bytes in S4.
+
+- "Single `pwsh`, same work" uses the fastest form we found: `ForEach-Object -Parallel` in S2 and .NET filtering in S3. S1 and S4 are already single commands.
+- In `agy-ptc doctor` (this machine, median of 3): direct `argv git --version` took `79 ms` vs cold `pwsh` `455 ms` (5.8x faster).
 - Reproduce locally (full report in [docs/benchmark.md](docs/benchmark.md); CI/perf regression suite in [tests/accept_perf.rs](tests/accept_perf.rs)):
 
 ```powershell

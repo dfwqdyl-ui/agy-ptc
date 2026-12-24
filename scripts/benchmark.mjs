@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// 可复现的「原生模式（pwsh -Command）vs PTC 模式（agy-ptc MCP run / run_code）」对照基准。
+// 可复现的「原生模式（pwsh -Command）vs 对照组（单次 pwsh 做同样的事）vs PTC 模式（agy-ptc MCP run / run_code）」对照基准。
 // 纯 Node.js ESM，零外部依赖。
 //
 // 用法示例：
@@ -20,6 +20,8 @@ const REPO_ROOT = path.resolve(SCRIPT_DIR, '..');
 const WARMUP_RUNS = 2;
 const DEFAULT_SAMPLES = 10;
 const BUDGET_BYTES = 8800;
+// 宿主把原生 run_command 的输出截到约 10,240 字节再交给模型（2026-12 在 Antigravity 会话记录里实测，宿主可能会改）
+const HOST_NATIVE_CAP_BYTES = 10240;
 
 function parseArgs(argv) {
   const opts = {
@@ -311,12 +313,13 @@ async function measure(fn, samples) {
 }
 
 function buildMarkdown(report) {
-  const rows = report.scenarios.map((s) => {
-    const speedup = s.ptc.p50Ms > 0 ? `${(s.native.p50Ms / s.ptc.p50Ms).toFixed(2)}x` : 'n/a';
-    const byteDelta =
-      s.native.bytes > 0 ? `${(((s.native.bytes - s.ptc.bytes) / s.native.bytes) * 100).toFixed(1)}%` : '0.0%';
-    return `| ${s.id} ${s.name} | ${s.native.calls} | ${s.ptc.calls} | ${s.native.p50Ms} / ${s.native.p95Ms} | ${s.ptc.p50Ms} / ${s.ptc.p95Ms} | ${speedup} | ${s.native.bytes.toLocaleString('en-US')} | ${s.ptc.bytes.toLocaleString('en-US')} | ${byteDelta} |`;
+  const num = (n) => n.toLocaleString('en-US');
+  const speedup = (base, ptc) => `${(base.p50Ms / ptc.p50Ms).toFixed(2)}x`;
+  const rows = report.scenarios.map(({ id, name, native, control, ptc }) => {
+    const seen = num(native.modelBytes) + (native.bytes > native.modelBytes ? ' [^cap]' : '');
+    return `| ${id} ${name} | ${native.calls} / ${control?.calls ?? '-'} / ${ptc.calls} | ${native.p50Ms} / ${native.p95Ms} | ${control ? `${control.p50Ms} / ${control.p95Ms}` : '-'} | ${ptc.p50Ms} / ${ptc.p95Ms} | ${speedup(native, ptc)} | ${control ? speedup(control, ptc) : '-'} | ${seen} / ${control ? num(control.modelBytes) : '-'} / ${num(ptc.modelBytes)} |`;
   });
+  const capped = report.scenarios.filter((s) => s.native.bytes > s.native.modelBytes);
 
   return [
     '# agy-ptc Benchmark Report (Native `pwsh` vs PTC MCP)',
@@ -327,9 +330,15 @@ function buildMarkdown(report) {
     `- **Samples**: ${report.meta.samples} measured (+${report.meta.warmups} warmups)`,
     `- **Reproduce**: \`${report.meta.command}\``,
     '',
-    '| Scenario | Native Calls | PTC Calls | Native P50/P95 (ms) | PTC P50/P95 (ms) | P50 Speedup | Native Bytes | PTC Bytes | Context Reduction |',
-    '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
+    '- **Native**: `pwsh -Command`, one call per command.',
+    '- **Control**: a single `pwsh` call doing the same work as PTC, using the fastest form we found (S2 `ForEach-Object -Parallel`, S3 .NET filtering). S1 and S4 are already single commands.',
+    '- **Model Bytes**: what reaches the model. Times are P50 / P95 in ms.',
+    '',
+    '| Scenario | Calls (Native / Control / PTC) | Native (ms) | Control (ms) | PTC (ms) | vs Native | vs Control | Model Bytes (Native / Control / PTC) |',
+    '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
     ...rows,
+    '',
+    `[^cap]: Antigravity truncates native command output to about ${num(HOST_NATIVE_CAP_BYTES)} bytes before the model sees it (measured from session transcripts in 2026-12; the host may change this). Raw output: ${capped.map((s) => `${s.id} ${num(s.native.bytes)} bytes`).join(', ')}.`,
     '',
   ].join('\n');
 }
@@ -343,6 +352,14 @@ async function main() {
   try {
     await client.initialize();
     const cwd = fixture.root;
+    // 对照组：单次 pwsh 完成与 PTC 相同的工作；输出不符合预期就报错，避免拿跑错的脚本比较
+    const control = (id, script, check) => async () => {
+      const r = await runPwsh(script, cwd);
+      const text = r.stdout.toString('utf8');
+      if (r.code !== 0 || !check(text)) throw new Error(`${id} control failed: ${text}${r.stderr.toString('utf8')}`);
+      return { calls: 1, bytes: r.bytes };
+    };
+    const count = (text, needle) => text.split(needle).length - 1;
 
     const scenariosDef = [
       {
@@ -378,6 +395,32 @@ async function main() {
           }
           return { calls: cmds.length, bytes };
         },
+        control: control(
+          'S2',
+          [
+            '$cmds = [ordered]@{',
+            "  status = 'git status --short'",
+            "  log = 'git log --oneline -5'",
+            "  branch = 'git branch --show-current'",
+            "  todo = 'git grep -n TODO src'",
+            '}',
+            '$dir = $PWD.Path',
+            '$r = @{}',
+            '$cmds.GetEnumerator() | ForEach-Object -ThrottleLimit 8 -Parallel {',
+            '  Set-Location $using:dir',
+            '  [pscustomobject]@{ Key = $_.Key; Text = (& ([scriptblock]::Create($_.Value))) -join "`n" }',
+            '} | ForEach-Object { $r[$_.Key] = $_.Text }',
+            '$count = (Get-ChildItem -Path src -File).Count',
+            '"status: $(if ($r.status) { $r.status } else { \'clean\' })"',
+            '"branch: $($r.branch)"',
+            '"files: $count"',
+            '"log: $($r.log)"',
+            '"todos:`n$($r.todo)"',
+          ].join('\n'),
+          (t) =>
+            ['status: clean', 'branch: main', 'files: 50', 'init benchmark fixture'].every((x) => t.includes(x)) &&
+            count(t, 'TODO') === 10,
+        ),
         ptc: async () => {
           const code = [
             "const fs = require('node:fs');",
@@ -410,6 +453,17 @@ async function main() {
           if (r.code !== 0) throw new Error(`S3 native failed: ${r.stderr.toString('utf8')}`);
           return { calls: 1, bytes: r.bytes };
         },
+        control: control(
+          'S3',
+          [
+            '$lines = [IO.File]::ReadAllLines("$PWD/logs/app.log")',
+            "$errors = $lines.Where({ $_.Contains('[ERROR]') })",
+            "$warns = $lines.Where({ $_.Contains('[WARN]') })",
+            '"total=$($lines.Count) warn=$($warns.Count) error=$($errors.Count)"',
+            '$errors[0..4]',
+          ].join('\n'),
+          (t) => /^total=\d+ warn=\d+ error=\d+/.test(t) && count(t, '[ERROR]') === 5,
+        ),
         ptc: async () => {
           const code = [
             "const fs = require('node:fs');",
@@ -452,8 +506,12 @@ async function main() {
     const scenarios = [];
     for (const s of scenariosDef) {
       const native = await measure(s.native, opts.samples);
+      const ctl = s.control ? await measure(s.control, opts.samples) : null;
       const ptc = await measure(s.ptc, opts.samples);
-      scenarios.push({ id: s.id, name: s.name, native, ptc });
+      // PTC 返回体默认不超过 8,800 字节，低于宿主上限，不会再被截断
+      for (const m of [native, ctl]) if (m) m.modelBytes = Math.min(m.bytes, HOST_NATIVE_CAP_BYTES);
+      ptc.modelBytes = ptc.bytes;
+      scenarios.push({ id: s.id, name: s.name, native, control: ctl, ptc });
     }
 
     const cpus = os.cpus();
