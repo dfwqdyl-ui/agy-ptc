@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use super::Task;
 use crate::config;
-use crate::output::HelperStats;
+use crate::output::{ErrorSubcode, HelperStats, StashStats};
 
 /// 元数据文件读取上限（1 MiB），防止异常或损坏文件导致无界内存读取。
 const META_MAX_BYTES: u64 = 1024 * 1024;
@@ -117,8 +117,12 @@ pub struct Meta {
     pub unclean: bool,
     /// 运行时上报的受控错误码（仅 `status == "error"` 时写出；旧版缺失时为 None）。
     pub error_code: Option<String>,
+    /// `user_runtime_error` 的细分子码；白名单外的值为 None，是否采用由 `finish` 按主码决定。
+    pub error_subcode: Option<ErrorSubcode>,
     /// `run_code` 模式子命令辅助统计（旧版缺失或损坏时静默降级为 None）。
     pub stats: Option<HelperStats>,
+    /// 会话暂存成功次数（没用过、旧版缺失或损坏时为 None）。
+    pub stash: Option<StashStats>,
 }
 
 /// 读取元数据文件的细分失败原因。
@@ -142,7 +146,13 @@ fn raw_os(e: &std::io::Error) -> Option<u32> {
 
 fn parse_helper_stats(v: &Value) -> Option<HelperStats> {
     let obj = v.as_object()?;
-    let get_u64 = |camel: &str, snake: &str| obj.get(camel).or_else(|| obj.get(snake)).and_then(Value::as_u64);
+    let get = |camel: &str, snake: &str| obj.get(camel).or_else(|| obj.get(snake));
+    let get_u64 = |camel: &str, snake: &str| get(camel, snake).and_then(Value::as_u64);
+    // 缺失是旧运行时；存在但不是非负整数时整个统计对象视为损坏
+    let optional = |camel: &str, snake: &str| match get(camel, snake) {
+        None => Some(None),
+        Some(n) => n.as_u64().map(Some),
+    };
     Some(HelperStats {
         run: get_u64("run", "run")?,
         pwsh: get_u64("pwsh", "pwsh")?,
@@ -152,7 +162,31 @@ fn parse_helper_stats(v: &Value) -> Option<HelperStats> {
         timed_out: get_u64("timedOut", "timed_out")?,
         truncated: get_u64("truncated", "truncated")?,
         helper_bytes: get_u64("helperBytes", "helper_bytes")?,
+        queued: optional("queued", "queued")?,
+        peak_concurrency: optional("peakConcurrency", "peak_concurrency")?,
     })
+}
+
+/// 非对象、缺字段、非法值或 `hits > reads` 视为损坏；全零等同没有。
+fn parse_stash_stats(v: &Value) -> Option<StashStats> {
+    let obj = v.as_object()?;
+    let get = |k: &str| obj.get(k).and_then(Value::as_u64);
+    let s = StashStats { writes: get("writes")?, reads: get("reads")?, hits: get("hits")?, deletes: get("deletes")? };
+    (s.hits <= s.reads && s != StashStats::default()).then_some(s)
+}
+
+fn parse_error_subcode(s: &str) -> Option<ErrorSubcode> {
+    match s {
+        "module_not_found" => Some(ErrorSubcode::ModuleNotFound),
+        "fs_error" => Some(ErrorSubcode::FsError),
+        "syntax_error" => Some(ErrorSubcode::SyntaxError),
+        "type_error" => Some(ErrorSubcode::TypeError),
+        "reference_error" => Some(ErrorSubcode::ReferenceError),
+        "range_error" => Some(ErrorSubcode::RangeError),
+        "thrown_error" => Some(ErrorSubcode::ThrownError),
+        "other" => Some(ErrorSubcode::Other),
+        _ => None,
+    }
 }
 
 /// 读取元数据：细分缺失、读 I/O 失败与损坏（超限、非法 JSON 或缺少字符串 `status`）。
@@ -184,7 +218,9 @@ pub fn read_meta(run: &RunDir) -> Result<Meta, MetaError> {
         return_truncated: obj.get("returnTruncated") == Some(&Value::Bool(true)),
         unclean: obj.get("unclean") == Some(&Value::Bool(true)),
         error_code: obj.get("errorCode").and_then(Value::as_str).map(str::to_string),
+        error_subcode: obj.get("errorSubcode").and_then(Value::as_str).and_then(parse_error_subcode),
         stats: obj.get("stats").and_then(parse_helper_stats),
+        stash: obj.get("stash").and_then(parse_stash_stats),
     })
 }
 

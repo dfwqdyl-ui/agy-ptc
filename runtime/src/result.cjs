@@ -10,11 +10,13 @@
 //   returnTruncated 返回值序列化后超过 32 MiB、在 UTF-8 字符边界上截断过时为 true；其余情况不写
 //   unclean         写元数据之前发生过单条命令超时（helper 调 markUnclean 在内存里置位）时为 true；其余情况不写
 //   errorCode       status 为 'error' 时的受控错误归因码；其余情况不写
+//   errorSubcode    errorCode 为 'user_runtime_error' 时的细分子码（封闭白名单，见 errors.cjs）；其余情况不写
 //   stats           仅 run_code 模式写出的子命令统计对象；argv 模式不写
 //   stash           store()/load() 成功次数 { writes, reads, hits, deletes }；全为 0 时不写
 'use strict';
 const fs = require('node:fs');
 const { errorLine } = require('./program.cjs');
+const { classifyUserError } = require('./errors.cjs');
 
 /* global __AGY_PTC_VERSION__ */
 const RUNTIME_VERSION = typeof __AGY_PTC_VERSION__ === 'string' ? __AGY_PTC_VERSION__ : 'dev';
@@ -133,14 +135,29 @@ function complete(value) {
   exitAfterFlush(0);
 }
 
-/** 错误消息：Error 取 `名称: 消息`（不含堆栈），其他值取可读表示。 */
-function describeError(err) {
-  if (err instanceof Error) {
-    const name = err.name || 'Error';
-    return err.message ? `${name}: ${err.message}` : name;
+/** 读错误对象的文本属性；getter 或字符串转换抛错时当作没有。 */
+function readText(err, key) {
+  try {
+    const value = err[key];
+    return value ? String(value) : '';
+  } catch {
+    return '';
   }
-  if (typeof err === 'string') return err;
-  return inspect(err);
+}
+
+/** 错误消息：Error 取 `名称: 消息`（不含堆栈），其他值取可读表示。绝不抛错，否则结果文件写不出来。 */
+function describeError(err) {
+  try {
+    if (err instanceof Error) {
+      const name = readText(err, 'name') || 'Error';
+      const message = readText(err, 'message');
+      return message ? `${name}: ${message}` : name;
+    }
+    if (typeof err === 'string') return err;
+    return inspect(err);
+  } catch {
+    return 'unknown error (its properties could not be read)';
+  }
 }
 
 function fail(err, errorCode) {
@@ -149,6 +166,7 @@ function fail(err, errorCode) {
     message: describeError(err),
     line: errorLine(err),
     ...(errorCode ? { errorCode } : {}),
+    ...(errorCode === 'user_runtime_error' && { errorSubcode: classifyUserError(err) }),
   };
   if (!writeMeta(meta)) return;
   exitAfterFlush(1);

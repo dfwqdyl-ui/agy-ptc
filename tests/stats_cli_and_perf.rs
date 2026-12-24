@@ -315,7 +315,8 @@ fn stats_cli_full_four_section_report_and_frozen_json_contract() {
         "unclean=2, spill_failed=1, job_release_failed=1, pump_io_error=1, clamped=1",
         "env_setup / pwsh_not_found: 9",
         "git: 10",
-        "共 12 条，展示最近 10 条（使用 --defects 查看完整列表）",
+        "共 11 条，展示最近 10 条（使用 --defects 查看完整列表）",
+        "另含 1 条仅带 unclean 标志的 ok 记录（使用 --defects 查看完整明细）",
         "已跳过损坏行 2 条",
     ] {
         assert!(def_txt.stdout.contains(needle), "missing {needle:?} in default text:\n{}", def_txt.stdout);

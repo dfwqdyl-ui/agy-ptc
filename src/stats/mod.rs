@@ -19,7 +19,7 @@ pub mod time;
 pub mod writer;
 
 #[allow(unused_imports)]
-pub use record::{Blame, CallRecord, Confidence, HelperStats, Outcome, Stage, Tool};
+pub use record::{Blame, CallRecord, Confidence, ErrorSubcode, HelperStats, Outcome, Stage, StashStats, Tool};
 #[allow(unused_imports)]
 pub use writer::{SHUTDOWN_DRAIN_TIMEOUT, StatsDrain, StatsWriter, cleanup_expired_on_startup, start_writer};
 

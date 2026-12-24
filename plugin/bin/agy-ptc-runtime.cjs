@@ -1,4 +1,4 @@
-// agy-ptc-runtime version=0.1.0 source-hash=4324afaec0d7c48f
+// agy-ptc-runtime version=0.1.0 source-hash=83a7c3661cda2264
 "use strict";
 var __getOwnPropNames = Object.getOwnPropertyNames;
 var __commonJS = (cb, mod) => function __require() {
@@ -169,12 +169,105 @@ ${header}`;
   }
 });
 
+// src/errors.cjs
+var require_errors = __commonJS({
+  "src/errors.cjs"(exports2, module2) {
+    "use strict";
+    var { isNativeError } = require("node:util/types");
+    var errorCodes = /* @__PURE__ */ new WeakMap();
+    function tagError(err, code) {
+      if (err && typeof err === "object") errorCodes.set(err, code);
+      return err;
+    }
+    function getErrorCode2(err) {
+      return err && typeof err === "object" ? errorCodes.get(err) ?? null : null;
+    }
+    var FS_CODES = /* @__PURE__ */ new Set([
+      "ENOENT",
+      "EACCES",
+      "EPERM",
+      "EISDIR",
+      "ENOTDIR",
+      "EEXIST",
+      "EBUSY",
+      "EMFILE",
+      "ENFILE",
+      "ENOSPC",
+      "EINVAL",
+      "ENOTEMPTY",
+      "EXDEV",
+      "ENAMETOOLONG",
+      "EROFS",
+      "ELOOP"
+    ]);
+    var FS_PATH_SYSCALLS = /* @__PURE__ */ new Set([
+      "open",
+      "stat",
+      "lstat",
+      "scandir",
+      "mkdir",
+      "rmdir",
+      "unlink",
+      "rename",
+      "copyfile",
+      "access",
+      "chmod",
+      "chown",
+      "realpath",
+      "readlink",
+      "symlink",
+      "link",
+      "truncate",
+      "utime",
+      "watch"
+    ]);
+    var FS_FD_SYSCALLS = /* @__PURE__ */ new Set(["read", "write", "fstat"]);
+    var NATIVE_CTOR_RE = /^function (SyntaxError|TypeError|ReferenceError|RangeError|Error)\(\) \{ \[native code\] \}$/;
+    var SUBCODE_BY_CTOR = {
+      SyntaxError: "syntax_error",
+      TypeError: "type_error",
+      ReferenceError: "reference_error",
+      RangeError: "range_error"
+    };
+    function isFsError(err, code) {
+      if (code.startsWith("ERR_FS_")) return true;
+      if (!FS_CODES.has(code)) return false;
+      const { syscall } = err;
+      return FS_FD_SYSCALLS.has(syscall) || FS_PATH_SYSCALLS.has(syscall) && typeof err.path === "string";
+    }
+    function nativeCtorName(proto) {
+      if (proto === null || !Object.hasOwn(proto, "constructor") || typeof proto.constructor !== "function") return void 0;
+      return NATIVE_CTOR_RE.exec(Function.prototype.toString.call(proto.constructor))?.[1];
+    }
+    function classifyUserError(err) {
+      try {
+        if (!isNativeError(err)) return "other";
+        const { code } = err;
+        if (typeof code === "string") {
+          if (code === "MODULE_NOT_FOUND" || code === "ERR_MODULE_NOT_FOUND") return "module_not_found";
+          if (isFsError(err, code)) return "fs_error";
+        }
+        const proto = Object.getPrototypeOf(err);
+        const ctorName = nativeCtorName(proto);
+        if (ctorName === void 0 || err.name !== ctorName) return "other";
+        if (ctorName !== "Error") return SUBCODE_BY_CTOR[ctorName];
+        const base = Object.getPrototypeOf(proto);
+        return !code && base !== null && Object.getPrototypeOf(base) === null ? "thrown_error" : "other";
+      } catch {
+        return "other";
+      }
+    }
+    module2.exports = { tagError, getErrorCode: getErrorCode2, classifyUserError };
+  }
+});
+
 // src/result.cjs
 var require_result = __commonJS({
   "src/result.cjs"(exports2, module2) {
     "use strict";
     var fs = require("node:fs");
     var { errorLine } = require_program();
+    var { classifyUserError } = require_errors();
     var RUNTIME_VERSION = true ? "0.1.0" : "dev";
     var RETURN_CAP = (() => {
       const max = 32 * 1024 * 1024;
@@ -265,20 +358,34 @@ var require_result = __commonJS({
       writeMeta({ status: "completed", hasReturn: text !== void 0, ...truncated && { returnTruncated: true } });
       exitAfterFlush(0);
     }
-    function describeError(err) {
-      if (err instanceof Error) {
-        const name = err.name || "Error";
-        return err.message ? `${name}: ${err.message}` : name;
+    function readText(err, key) {
+      try {
+        const value = err[key];
+        return value ? String(value) : "";
+      } catch {
+        return "";
       }
-      if (typeof err === "string") return err;
-      return inspect(err);
+    }
+    function describeError(err) {
+      try {
+        if (err instanceof Error) {
+          const name = readText(err, "name") || "Error";
+          const message = readText(err, "message");
+          return message ? `${name}: ${message}` : name;
+        }
+        if (typeof err === "string") return err;
+        return inspect(err);
+      } catch {
+        return "unknown error (its properties could not be read)";
+      }
     }
     function fail(err, errorCode) {
       const meta = {
         status: "error",
         message: describeError(err),
         line: errorLine(err),
-        ...errorCode ? { errorCode } : {}
+        ...errorCode ? { errorCode } : {},
+        ...errorCode === "user_runtime_error" && { errorSubcode: classifyUserError(err) }
       };
       if (!writeMeta(meta)) return;
       exitAfterFlush(1);
@@ -289,22 +396,6 @@ var require_result = __commonJS({
       exitAfterFlush(1);
     }
     module2.exports = { init, setStatsProvider, setStashProvider, setCommitHook, complete, fail, exited, unfinished, markUnclean };
-  }
-});
-
-// src/errors.cjs
-var require_errors = __commonJS({
-  "src/errors.cjs"(exports2, module2) {
-    "use strict";
-    var errorCodes = /* @__PURE__ */ new WeakMap();
-    function tagError(err, code) {
-      if (err && typeof err === "object") errorCodes.set(err, code);
-      return err;
-    }
-    function getErrorCode2(err) {
-      return err && typeof err === "object" ? errorCodes.get(err) ?? null : null;
-    }
-    module2.exports = { tagError, getErrorCode: getErrorCode2 };
   }
 });
 

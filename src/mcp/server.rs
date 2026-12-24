@@ -250,6 +250,7 @@ impl ServerHandler for Ptc {
         let mut rec =
             stats::CallRecord::new_minimal(ts, build, tool, outcome, blame, started.elapsed().as_millis() as u64);
         rec.error_code = error_code.map(str::to_string);
+        rec.error_subcode = exec.fault.and_then(|f| f.error_subcode).map(map_error_subcode);
         rec.stage = stage;
         rec.confidence = confidence;
         rec.os_error = os_error;
@@ -272,6 +273,7 @@ impl ServerHandler for Ptc {
         rec.code_bytes = code_bytes;
         rec.code_lines = code_lines;
         rec.helpers = if tool == stats::Tool::RunCode { exec.helpers.map(map_helpers) } else { None };
+        rec.stash = exec.stash.map(map_stash);
         rec.error_line = error_line;
         rec.clamped = clamped;
         if capture_context && rec.should_capture_context() {
@@ -316,6 +318,27 @@ fn map_helpers(h: output::HelperStats) -> stats::HelperStats {
         timed_out: h.timed_out,
         truncated: h.truncated,
         helper_bytes: h.helper_bytes,
+        queued: h.queued,
+        peak_concurrency: h.peak_concurrency,
+    }
+}
+
+fn map_stash(s: output::StashStats) -> stats::StashStats {
+    stats::StashStats { writes: s.writes, reads: s.reads, hits: s.hits, deletes: s.deletes }
+}
+
+fn map_error_subcode(sub: output::ErrorSubcode) -> stats::ErrorSubcode {
+    use output::ErrorSubcode as O;
+    use stats::ErrorSubcode as S;
+    match sub {
+        O::ModuleNotFound => S::ModuleNotFound,
+        O::FsError => S::FsError,
+        O::SyntaxError => S::SyntaxError,
+        O::TypeError => S::TypeError,
+        O::ReferenceError => S::ReferenceError,
+        O::RangeError => S::RangeError,
+        O::ThrownError => S::ThrownError,
+        O::Other => S::Other,
     }
 }
 

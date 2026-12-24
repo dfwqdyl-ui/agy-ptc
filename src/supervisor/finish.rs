@@ -84,6 +84,7 @@ pub(super) fn finish(job: JobGuard, run: &RunDir, runtime: &std::path::Path, p: 
             exec.job_release_failed = job_release_failed;
             exec.pump_io_error = has_pump_error;
             exec.helpers = m.stats;
+            exec.stash = m.stash;
             exec
         }
         Ok(m) if m.status == "completed" => {
@@ -102,6 +103,7 @@ pub(super) fn finish(job: JobGuard, run: &RunDir, runtime: &std::path::Path, p: 
                         exec.unclean = m.unclean;
                         exec.pump_io_error = has_pump_error;
                         exec.helpers = m.stats;
+                        exec.stash = m.stash;
                         exec.fault = Some(Fault::new(kind, FaultStage::ReturnRead).with_os_error(os_error));
                         return exec;
                     }
@@ -116,6 +118,7 @@ pub(super) fn finish(job: JobGuard, run: &RunDir, runtime: &std::path::Path, p: 
             exec.job_release_failed = job_release_failed;
             exec.pump_io_error = has_pump_error;
             exec.helpers = m.stats;
+            exec.stash = m.stash;
             exec
         }
         Ok(m) => {
@@ -127,7 +130,12 @@ pub(super) fn finish(job: JobGuard, run: &RunDir, runtime: &std::path::Path, p: 
                 }
                 "error" => {
                     let (kind, stage) = classify_runtime_error_code(m.error_code.as_deref());
-                    Fault::new(kind, stage).with_error_line(error_line)
+                    let mut fault = Fault::new(kind, stage).with_error_line(error_line);
+                    // 子码只跟 `user_runtime_error` 走，其他主码夹带的一律忽略
+                    if kind == FaultKind::UserRuntimeError {
+                        fault.error_subcode = m.error_subcode;
+                    }
+                    fault
                 }
                 _ => Fault::new(FaultKind::MetaUnknownStatus, FaultStage::MetaRead),
             };
@@ -139,6 +147,7 @@ pub(super) fn finish(job: JobGuard, run: &RunDir, runtime: &std::path::Path, p: 
             exec.unclean = m.unclean;
             exec.pump_io_error = has_pump_error;
             exec.helpers = m.stats;
+            exec.stash = m.stash;
             exec.fault = Some(fault);
             exec
         }

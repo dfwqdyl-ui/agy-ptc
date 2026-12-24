@@ -9,7 +9,7 @@ use serde_json::{Map, Value, json};
 
 use super::metrics::{CoreMetrics, CoreMetricsAccumulator};
 use super::path::{DirReadState, open_file_safe_read, validate_stats_dir_for_read};
-use super::record::{Blame, CallRecord, Confidence, MAX_READ_LINE_BYTES, Tool, normalize_exe};
+use super::record::{Blame, CallRecord, Confidence, ErrorSubcode, MAX_READ_LINE_BYTES, Tool, normalize_exe};
 use super::time::{UtcTimestamp, parse_month_file_name, parse_rfc3339_utc, window_since_epoch};
 use crate::config::{self, ResolvedStatsDir};
 
@@ -270,6 +270,7 @@ where
 struct ErrorHotspot {
     blame: Blame,
     error_code: String,
+    error_subcode: Option<&'static str>,
     count: u64,
 }
 
@@ -306,7 +307,7 @@ fn format_share_pct(count: u64, total: u64) -> String {
 
 fn aggregate_report<'a>(records: &'a [IndexedRecord], limit: usize) -> AggregatedReport<'a> {
     let mut core_acc = CoreMetricsAccumulator::with_capacity(records.len());
-    let mut error_counts: BTreeMap<(&'static str, String), (Blame, u64)> = BTreeMap::new();
+    let mut error_counts: BTreeMap<(&'static str, String, Option<&'static str>), (Blame, u64)> = BTreeMap::new();
     let mut exe_counts: BTreeMap<&'static str, u64> = BTreeMap::new();
     let mut all_defects: Vec<&'a IndexedRecord> = Vec::new();
 
@@ -323,7 +324,9 @@ fn aggregate_report<'a>(records: &'a [IndexedRecord], limit: usize) -> Aggregate
 
         if r.blame != Blame::Ok {
             let code = r.error_code.as_deref().unwrap_or("unknown").to_string();
-            let entry = error_counts.entry((r.blame.as_str(), code)).or_insert((r.blame, 0));
+            let entry = error_counts
+                .entry((r.blame.as_str(), code, r.error_subcode.map(ErrorSubcode::as_str)))
+                .or_insert((r.blame, 0));
             entry.1 += 1;
         }
 
@@ -334,13 +337,19 @@ fn aggregate_report<'a>(records: &'a [IndexedRecord], limit: usize) -> Aggregate
 
     let mut top_errors: Vec<ErrorHotspot> = error_counts
         .into_iter()
-        .map(|((_, error_code), (blame, count))| ErrorHotspot { blame, error_code, count })
+        .map(|((_, error_code, error_subcode), (blame, count))| ErrorHotspot {
+            blame,
+            error_code,
+            error_subcode,
+            count,
+        })
         .collect();
     top_errors.sort_by(|a, b| {
         b.count
             .cmp(&a.count)
             .then_with(|| a.blame.as_str().cmp(b.blame.as_str()))
             .then_with(|| a.error_code.cmp(&b.error_code))
+            .then_with(|| a.error_subcode.cmp(&b.error_subcode))
     });
     top_errors.truncate(limit);
 
@@ -355,11 +364,13 @@ fn aggregate_report<'a>(records: &'a [IndexedRecord], limit: usize) -> Aggregate
 }
 
 fn format_defect_line(r: &CallRecord, allow_context: bool) -> String {
-    let confidence_tag = if r.blame == Blame::PluginDefect {
+    let blame_tag = if r.blame == Blame::PluginDefect {
         match r.confidence {
             Some(Confidence::Confirmed) => " [confirmed]",
             Some(Confidence::Suspect) | None => " [suspect]",
         }
+    } else if r.is_ok_only_unclean() {
+        " [ok_unclean]"
     } else {
         ""
     };
@@ -371,7 +382,7 @@ fn format_defect_line(r: &CallRecord, allow_context: bool) -> String {
         r.tool.as_str(),
         r.outcome.as_str(),
         r.blame.as_str(),
-        confidence_tag,
+        blame_tag,
         code
     );
     if let Some(stage) = r.stage {
@@ -476,6 +487,28 @@ pub(crate) fn render_text_summary(
         c.helpers.single_run_passthrough,
         format_ratio_pct(c.helpers.single_run_passthrough_ratio, 1),
     ));
+    let conc = &c.helpers.concurrency;
+    if conc.samples > 0 {
+        out.push_str(&format!(
+            "    子命令并发（样本={}）：有排队的调用={}，排队子命令={}，峰值并发={}\n",
+            conc.samples,
+            conc.queued_calls,
+            conc.queued_helpers_total,
+            format_opt_u64(conc.peak_max),
+        ));
+    }
+    let stash = &c.stash.totals;
+    if c.stash.samples > 0 {
+        out.push_str(&format!(
+            "  会话暂存 stash（样本={}）：writes={}, reads={}, hits={}, deletes={}（命中率={}）\n",
+            c.stash.samples,
+            stash.writes,
+            stash.reads,
+            stash.hits,
+            stash.deletes,
+            format_ratio_pct(c.stash.hit_rate(), 1),
+        ));
+    }
     out.push_str(&format!(
         "  渲染前后字节：returned={} B / raw={} B（比例={}，样本={}）\n",
         c.render_bytes.returned_bytes,
@@ -528,6 +561,13 @@ pub(crate) fn render_text_summary(
         c.output_flags.spilled,
         c.total_calls,
     ));
+    let src = &c.output_flags.spill_sources;
+    if c.output_flags.spilled > 0 {
+        out.push_str(&format!(
+            "    落盘来源：run={}, zero_helper={}, single_pass={}, multi_pass={}, other={}\n",
+            src.run, src.zero_helper, src.single_pass, src.multi_pass, src.other,
+        ));
+    }
     out.push_str(&format!("  总耗时（total_ms）：{}\n", c.latency.total.format_text()));
     out.push_str(&format!("  执行耗时（exec_ms）：{}\n", c.latency.exec.format_text()));
     out.push_str(&format!("  排队耗时（queue_ms）：{}\n", c.latency.queue.format_text()));
@@ -585,7 +625,8 @@ pub(crate) fn render_text_summary(
     } else {
         out.push_str(&format!("  Top 错误热点（最多 {} 项）：\n", opts.limit));
         for e in &rep.top_errors {
-            out.push_str(&format!("    - {} / {}: {}\n", e.blame.as_str(), e.error_code, e.count));
+            let sub = e.error_subcode.map(|s| format!(" ({s})")).unwrap_or_default();
+            out.push_str(&format!("    - {} / {}{}: {}\n", e.blame.as_str(), e.error_code, sub, e.count));
         }
     }
     if rep.top_executables.is_empty() {
@@ -661,19 +702,27 @@ pub(crate) fn render_text_summary(
         }
     } else {
         let cap = opts.limit.min(10);
-        let shown = rep.all_defects.len().min(cap);
+        let (noise, defects): (Vec<_>, Vec<_>) =
+            rep.all_defects.into_iter().partition(|i| i.record.is_ok_only_unclean());
+        let shown = defects.len().min(cap);
         out.push_str("\n【4. 近期疑似插件/环境问题摘录】\n");
-        if rep.all_defects.is_empty() {
+        if defects.is_empty() {
             out.push_str("  无近期疑似插件/环境问题记录（可用 --defects 查看完整缺陷视图）。\n");
         } else {
             out.push_str(&format!(
                 "  共 {} 条，展示最近 {} 条（使用 --defects 查看完整列表）：\n",
-                rep.all_defects.len(),
+                defects.len(),
                 shown
             ));
-            for item in rep.all_defects.into_iter().take(cap) {
+            for item in defects.into_iter().take(cap) {
                 out.push_str(&format_defect_line(&item.record, allow_context));
             }
+        }
+        if !noise.is_empty() {
+            out.push_str(&format!(
+                "  另含 {} 条仅带 unclean 标志的 ok 记录（使用 --defects 查看完整明细）\n",
+                noise.len()
+            ));
         }
     }
 
@@ -698,11 +747,15 @@ pub(crate) fn build_json_report(
         .top_errors
         .into_iter()
         .map(|e| {
-            json!({
+            let mut v = json!({
                 "blame": e.blame.as_str(),
                 "error_code": e.error_code,
                 "count": e.count,
-            })
+            });
+            if let Some(sub) = e.error_subcode {
+                v["error_subcode"] = Value::from(sub);
+            }
+            v
         })
         .collect();
     let top_executables: Vec<Value> = rep
@@ -723,6 +776,8 @@ pub(crate) fn build_json_report(
     };
 
     let c = &rep.core;
+    let stash = &c.stash.totals;
+    let src = &c.output_flags.spill_sources;
     json!({
         "schema_version": 1,
         "query": {
@@ -765,6 +820,18 @@ pub(crate) fn build_json_report(
                 "active_p50_per_run_code": c.helpers.active_p50_per_run_code,
                 "single_run_passthrough": c.helpers.single_run_passthrough,
                 "single_run_passthrough_ratio": c.helpers.single_run_passthrough_ratio,
+                "concurrency_samples": c.helpers.concurrency.samples,
+                "queued_calls": c.helpers.concurrency.queued_calls,
+                "queued_helpers_total": c.helpers.concurrency.queued_helpers_total,
+                "peak_concurrency_max": c.helpers.concurrency.peak_max,
+            },
+            "stash": {
+                "samples": c.stash.samples,
+                "writes": stash.writes,
+                "reads": stash.reads,
+                "hits": stash.hits,
+                "deletes": stash.deletes,
+                "hit_rate": c.stash.hit_rate(),
             },
             "render_bytes": {
                 "samples": c.render_bytes.samples,
@@ -803,6 +870,13 @@ pub(crate) fn build_json_report(
                 "spill_rate": c.output_flags.spill_rate,
                 "large_raw_50kb": c.output_flags.large_raw_50kb,
                 "run_code_large_raw_50kb": c.output_flags.run_code_large_raw_50kb,
+                "spill_sources": {
+                    "run": src.run,
+                    "zero_helper": src.zero_helper,
+                    "single_pass": src.single_pass,
+                    "multi_pass": src.multi_pass,
+                    "other": src.other,
+                },
             },
             "latency_ms": {
                 "total": c.latency.total.to_json(),

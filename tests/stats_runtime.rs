@@ -528,7 +528,9 @@ return r.timedOut ? "timed-out" : "unexpected";"#,
                 "spawn_error": 4,
                 "timed_out": 0,
                 "truncated": 1,
-                "helper_bytes": 169
+                "helper_bytes": 169,
+                "queued": 0,
+                "peak_concurrency": 2
             }),
             "{h:?} batch helpers: {}",
             recs[0]
@@ -559,7 +561,9 @@ return r.timedOut ? "timed-out" : "unexpected";"#,
                 "spawn_error": 0,
                 "timed_out": 0,
                 "truncated": 0,
-                "helper_bytes": 0
+                "helper_bytes": 0,
+                "queued": 0,
+                "peak_concurrency": 0
             }),
             "{}",
             recs[3]
@@ -779,4 +783,361 @@ fn pwsh_script_too_long_outranks_invalid_timeout() {
     assert_eq!(recs.len(), 1, "{recs:#?}");
     assert_eq!(recs[0]["error_code"], "pwsh_script_too_long", "{}", recs[0]);
     assert_eq!(pwsh_bash_counts(&recs[0]), (1, 0, 1), "{}", recs[0]);
+}
+
+/// 逐个执行用例程序（第一项是代码），返回按顺序对应的 `(返回文本, 统计记录)`。
+fn run_and_collect(tag: &str, h: Handshake, envs: &[(&str, &str)], codes: &[&str]) -> Vec<(String, Value)> {
+    let root = temp_root(tag);
+    let stats_dir = root.join("stats");
+    let mut spawn = Spawn::default().env("AGY_PTC_TEST_STATS_DIR", stats_dir.to_string_lossy());
+    for (k, v) in envs {
+        spawn = spawn.env(k, *v);
+    }
+    let mut c = Client::connect_with(h, spawn);
+    let texts: Vec<String> = codes.iter().map(|code| c.run_code(code).0).collect();
+    assert!(c.shutdown_graceful(Duration::from_secs(5)).1, "{h:?}");
+    let recs = read_jsonl_records(&stats_dir);
+    assert_eq!(recs.len(), codes.len(), "{h:?}: {recs:#?}");
+    texts.into_iter().zip(recs).collect()
+}
+
+/// 结果协议里的新增字段：子码只在 `user_runtime_error` 且值在白名单内时落盘；`stash` 损坏只丢 `stash`；
+/// 排队/峰值存在但非法时整个 `helpers` 作废，缺失（旧运行时）则只是没有这两项。
+#[test]
+fn meta_subcode_stash_and_concurrency_fields_are_validated_in_isolation() {
+    let root = temp_root("stats-rt-new-meta");
+    let fake_runtime = root.join("fake-runtime.cjs");
+    fs::write(
+        &fake_runtime,
+        r#"const fs = require('node:fs');
+const p = JSON.parse(fs.readFileSync(0, 'utf8'));
+fs.writeFileSync(p.metaPath, p.code);"#,
+    )
+    .unwrap();
+    let ok_stats = json!({"run": 1, "pwsh": 0, "bash": 0, "nonZero": 0, "spawnError": 0, "timedOut": 0,
+                          "truncated": 0, "helperBytes": 5, "queued": 0, "peakConcurrency": 1});
+    let ok_stash = json!({"writes": 1, "reads": 2, "hits": 1, "deletes": 0});
+    let meta = |code: &str, extra: Value| {
+        let mut v = json!({"runtimeVersion": env!("CARGO_PKG_VERSION"), "status": "error", "errorCode": code,
+                           "message": "m", "line": null, "stats": ok_stats, "stash": ok_stash});
+        v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        v
+    };
+    let user = "user_runtime_error";
+    let without = |key: &str| {
+        let mut s = ok_stats.clone();
+        s.as_object_mut().unwrap().remove(key);
+        json!({ "stats": s })
+    };
+    let with = |key: &str, val: Value| {
+        let mut s = ok_stats.clone();
+        s[key] = val;
+        json!({ "stats": s })
+    };
+    // (元数据, 子码, stash 是否保留, helpers 是否保留)
+    let cases = [
+        (meta(user, json!({"errorSubcode": "fs_error"})), Some("fs_error"), true, true),
+        (meta(user, json!({})), None, true, true),
+        (meta(user, json!({"errorSubcode": "C:\\secret\\file"})), None, true, true),
+        (meta(user, json!({"errorSubcode": 7})), None, true, true),
+        (meta("unattributed_uncaught", json!({"errorSubcode": "type_error"})), None, true, true),
+        (meta("js_syntax_error", json!({"errorSubcode": "syntax_error"})), None, true, true),
+        (meta("future_unknown_code", json!({"errorSubcode": "other"})), None, true, true),
+        (meta(user, json!({"stash": "secret-key"})), None, false, true),
+        (meta(user, json!({"stash": {"writes": 1, "reads": 1, "hits": 1}})), None, false, true),
+        (meta(user, json!({"stash": {"writes": -1, "reads": 1, "hits": 1, "deletes": 0}})), None, false, true),
+        (meta(user, json!({"stash": {"writes": 0, "reads": 1, "hits": 2, "deletes": 0}})), None, false, true),
+        (meta(user, json!({"stash": {"writes": 0, "reads": 0, "hits": 0, "deletes": 0}})), None, false, true),
+        (meta(user, with("queued", json!(-1))), None, true, false),
+        (meta(user, with("peakConcurrency", json!("8"))), None, true, false),
+        // 正常完成、非零退出、返回值文件缺失三条路径同样带出 stash 与 helpers
+        (meta(user, json!({"status": "completed", "hasReturn": false})), None, true, true),
+        (meta(user, json!({"status": "completed", "hasReturn": false, "exitCode": 3})), None, true, true),
+        (meta(user, json!({"status": "completed", "hasReturn": true})), None, true, true),
+    ];
+    let codes: Vec<String> = cases.iter().map(|(m, ..)| m.to_string()).collect();
+    let mut codes: Vec<&str> = codes.iter().map(String::as_str).collect();
+    let legacy = [meta(user, without("queued")).to_string(), meta(user, without("peakConcurrency")).to_string()];
+    codes.extend(legacy.iter().map(String::as_str));
+
+    for h in Handshake::ALL {
+        let envs = [("AGY_PTC_RUNTIME", &*fake_runtime.to_string_lossy())];
+        let out = run_and_collect("stats-rt-new-meta-out", h, &envs, &codes);
+        for ((meta, sub, stash, helpers), (_, rec)) in cases.iter().zip(&out) {
+            assert_eq!(rec.get("error_subcode").and_then(Value::as_str), *sub, "{h:?} {meta}\n{rec}");
+            assert_eq!(rec.get("stash"), stash.then_some(&ok_stash), "{h:?} {meta}\n{rec}");
+            assert_eq!(rec.get("helpers").is_some(), *helpers, "{h:?} {meta}\n{rec}");
+            assert!(!rec.to_string().contains("secret"), "{rec}");
+        }
+        for (key, (_, rec)) in ["queued", "peak_concurrency"].iter().zip(&out[cases.len()..]) {
+            assert!(rec["helpers"].get(key).is_none(), "{h:?}: {rec}");
+            assert_eq!(rec["helpers"]["helper_bytes"], 5, "{h:?}: {rec}");
+        }
+    }
+}
+
+/// 排队、峰值与暂存计数从真实运行时一路进到 JSONL 和 `stats --json`；JSONL 里没有键名和内容。
+#[test]
+fn concurrency_and_stash_gauges_flow_from_runtime_to_summary() {
+    let node = path_js(&common::node_exe());
+    let queued = format!(
+        "await Promise.all([1, 2, 3, 4, 5].map(() => run({node}, ['-e', 'setTimeout(() => {{}}, 200)']))); return 'ok';"
+    );
+    for h in Handshake::ALL {
+        let root = temp_root("stats-rt-gauges");
+        let (stats_dir, temp) = (root.join("stats"), root.join("temp"));
+        fs::create_dir_all(&temp).unwrap();
+        let mut c = Client::connect_with(
+            h,
+            Spawn::default()
+                .env("AGY_PTC_TEST_STATS_DIR", stats_dir.to_string_lossy())
+                .env("AGY_PTC_TEST_TEMP_DIR", temp.to_string_lossy())
+                .env("AGY_PTC_HELPER_CONCURRENCY", "2"),
+        );
+        assert_eq!(c.run_code(&queued), ("ok".into(), false), "{h:?}");
+        let (t, e) =
+            c.run_code("store('SECRETKEY', 'SECRETVALUE'); load('SECRETKEY'); load('MISSINGKEY'); return 'ok';");
+        assert!(!e, "{h:?}: {t}");
+        // 出错的调用同样带出已发生的暂存计数
+        assert!(c.run_code("load('SECRETKEY'); store('SECRETKEY', undefined); throw new Error('boom');").1, "{h:?}");
+        assert_eq!(c.run_code("return 'plain';"), ("plain".into(), false));
+        assert!(c.shutdown_graceful(Duration::from_secs(5)).1);
+
+        let recs = read_jsonl_records(&stats_dir);
+        assert_eq!(recs[0]["helpers"]["queued"], 3, "{h:?}: {}", recs[0]);
+        assert_eq!(recs[0]["helpers"]["peak_concurrency"], 2, "{h:?}: {}", recs[0]);
+        assert!(recs[0].get("stash").is_none(), "没用过暂存时省略: {}", recs[0]);
+        assert_eq!(recs[1]["stash"], json!({"writes": 1, "reads": 2, "hits": 1, "deletes": 0}), "{h:?}");
+        assert_eq!(recs[2]["stash"], json!({"writes": 0, "reads": 1, "hits": 1, "deletes": 1}), "{h:?}");
+        assert_eq!(recs[2]["error_subcode"], "thrown_error", "{h:?}: {}", recs[2]);
+        assert_eq!(recs[3]["helpers"]["queued"], 0, "上报的 0 必须落盘: {}", recs[3]);
+        let raw = json!(recs).to_string();
+        for secret in ["SECRETKEY", "SECRETVALUE", "MISSINGKEY", "boom"] {
+            assert!(!raw.contains(secret), "{secret} 泄漏进统计: {raw}");
+        }
+
+        let out = common::StatsCmd::new().stats_dir(&stats_dir).args(["--all", "--json"]).run();
+        let v: Value = serde_json::from_str(&out.stdout).unwrap();
+        let helpers = &v["summary"]["helpers"];
+        assert_eq!(helpers["concurrency_samples"], 4, "{helpers}");
+        assert_eq!((&helpers["queued_calls"], &helpers["queued_helpers_total"]), (&json!(1), &json!(3)));
+        assert_eq!(helpers["peak_concurrency_max"], 2);
+        assert_eq!(v["summary"]["stash"]["hit_rate"], 0.6667, "{}", v["summary"]["stash"]);
+        assert_eq!(v["top_errors"][0]["error_subcode"], "thrown_error", "{}", v["top_errors"]);
+    }
+}
+
+/// `user_runtime_error` 的 8 类受控子码：每个程序抛一个错，核对主码不变、子码精确；其他主码不带子码。
+#[test]
+fn user_runtime_error_subcodes_are_classified_by_error_identity() {
+    let node = path_js(&common::node_exe());
+    // 手工拼的系统错误：原生 Error 加上给定属性
+    let sys = |props: &str| format!("throw Object.assign(new Error('x'), {{ {props} }});");
+    let mut cases: Vec<(String, Option<&str>)> = Vec::new();
+    let mut add = |sub: &'static str, code: &str| cases.push((code.to_string(), Some(sub)));
+
+    for code in ["require('agy-ptc-no-such-module');", "await import('agy-ptc-no-such-module');"] {
+        add("module_not_found", code);
+    }
+
+    let fs_prelude = "const fs = require('fs'), path = require('path');\
+        const dir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'agy-ptc-sub-'));\
+        process.on('exit', () => fs.rmSync(dir, { recursive: true, force: true }));";
+    for code in [
+        "fs.readFileSync(path.join(dir, 'missing'));",
+        "await fs.promises.readFile(path.join(dir, 'missing'));",
+        "fs.mkdirSync(dir);",
+        "fs.writeFileSync(path.join(dir, 'f'), ''); fs.rmdirSync(dir);",
+        // 基于 fd 的读不附带 path
+        "fs.readFileSync(dir);",
+        // ERR_FS_*：直接原型的构造器不是原生函数，只看 code
+        "fs.rmSync(dir);",
+    ] {
+        add("fs_error", &format!("{fs_prelude}{code}"));
+    }
+    for code in [
+        "ENOENT",
+        "EACCES",
+        "EPERM",
+        "EISDIR",
+        "ENOTDIR",
+        "EEXIST",
+        "EBUSY",
+        "EMFILE",
+        "ENFILE",
+        "ENOSPC",
+        "EINVAL",
+        "ENOTEMPTY",
+        "EXDEV",
+        "ENAMETOOLONG",
+        "EROFS",
+        "ELOOP",
+    ] {
+        add("fs_error", &sys(&format!("code: '{code}', syscall: 'open', path: 'p'")));
+    }
+    for syscall in [
+        "open", "stat", "lstat", "fstat", "scandir", "read", "write", "mkdir", "rmdir", "unlink", "rename", "copyfile",
+        "access", "chmod", "chown", "realpath", "readlink", "symlink", "link", "truncate", "utime", "watch",
+    ] {
+        add("fs_error", &sys(&format!("code: 'EPERM', syscall: '{syscall}', path: 'p'")));
+        let by_fd = ["read", "write", "fstat"].contains(&syscall);
+        add(if by_fd { "fs_error" } else { "other" }, &sys(&format!("code: 'EPERM', syscall: '{syscall}'")));
+    }
+
+    for code in ["JSON.parse('{');", "eval('if (');", "throw new SyntaxError('x');"] {
+        add("syntax_error", code);
+    }
+    for code in [
+        "null.x;",
+        "require('path').join(1);",
+        "require('vm').runInNewContext('null.x');",
+        "throw require('vm').runInNewContext('new TypeError(\"x\")');",
+    ] {
+        add("type_error", code);
+    }
+    for code in ["agyPtcUndefinedName;", "require('vm').runInNewContext('agyPtcUndefinedName');"] {
+        add("reference_error", code);
+    }
+    for code in ["Buffer.alloc(-1);", "new Array(-1);", "(function f() { f(); })();"] {
+        add("range_error", code);
+    }
+    for code in [
+        "throw new Error('x');",
+        "throw require('vm').runInNewContext('new Error(\"x\")');",
+        // 只有 message 读不出来：分类不依赖 message
+        "throw Object.defineProperty(new Error('x'), 'message', { get() { throw new Error('y'); } });",
+    ] {
+        add("thrown_error", code);
+    }
+    for code in [
+        "throw 'plain';",
+        "throw null;",
+        "throw undefined;",
+        "throw { code: 'ENOENT', syscall: 'open', path: 'p' };",
+        "throw { code: 'MODULE_NOT_FOUND', name: 'TypeError' };",
+        "throw Object.create(TypeError.prototype);",
+        "throw new Proxy(new TypeError('x'), {});",
+        "class E extends Error {} throw new E('x');",
+        "class Fake extends Error { name = 'TypeError'; } throw new Fake('x');",
+        "class SubTE extends TypeError {} throw new SubTE('x');",
+        "class SubSE extends SyntaxError { name = 'SyntaxError'; } throw new SubSE('x');",
+        "throw Object.assign(new Error('x'), { name: 'TypeError' });",
+        "throw Object.assign(new TypeError('x'), { name: 'Custom' });",
+        "throw Object.setPrototypeOf(new Error('x'), null);",
+        // 直接原型自带原生构造器，但原型链不是恰好两步
+        "throw Object.setPrototypeOf(new Error('x'), Object.assign(Object.create(Error.prototype), { constructor: Error }));",
+        "throw Object.setPrototypeOf(new Error('x'), Object.assign(Object.create(null), { constructor: Error, name: 'Error' }));",
+        "decodeURIComponent('%');",
+        "require('assert')(false);",
+        "require('child_process').execFileSync('agy-ptc-no-such-exe');",
+        "throw Object.defineProperty(new TypeError('x'), 'name', { get() { throw new Error('y'); } });",
+        "throw Object.defineProperty(new Error('x'), 'code', { get() { throw new Error('y'); } });",
+        "throw Object.setPrototypeOf(new Error('x'), new Proxy({}, { getPrototypeOf() { throw 1; } }));",
+        // code 不是字符串：不参与匹配，但也不算"没有 code"
+        "throw Object.assign(new Error('x'), { code: 42 });",
+        "throw Object.assign(new Error('x'), { code: { startsWith: () => true } });",
+    ] {
+        add("other", code);
+    }
+    for props in [
+        "code: 'ENOENT', syscall: 'spawnSync git', path: 'git'",
+        "code: 'ENOENT', syscall: 'spawn git', path: 'git'",
+        "code: 'EPERM', syscall: 'open', path: 1",
+        "code: 'EPERM', path: 'p'",
+        "code: 'ETIMEDOUT', syscall: 'read'",
+        "code: 'X_ERR_FS_', syscall: 'open', path: 'p'",
+    ] {
+        add("other", &sys(props));
+    }
+    // 主码优先：不是 user_runtime_error 的一律没有子码
+    for code in [
+        "if (".to_string(),
+        "setTimeout(() => null.x, 1); await new Promise((r) => setTimeout(r, 5000));".to_string(),
+        "Promise.reject(new TypeError('x')); await new Promise((r) => setTimeout(r, 5000));".to_string(),
+        "await run('agy-ptc-no-such-exe');".to_string(),
+        format!("await run({node}, 'not-an-array');"),
+        "store('bad key', 1);".to_string(),
+    ] {
+        cases.push((code, None));
+    }
+
+    let codes: Vec<&str> = cases.iter().map(|(c, _)| c.as_str()).collect();
+    let out = run_and_collect("stats-rt-subcode", Handshake::Discover, &[], &codes);
+    for ((code, want), (text, rec)) in cases.iter().zip(&out) {
+        assert_eq!(rec["error_code"] == "user_runtime_error", want.is_some(), "{code}\n{text}\n{rec}");
+        assert_eq!(rec.get("error_subcode").and_then(Value::as_str), *want, "{code}\n{text}\n{rec}");
+    }
+}
+
+/// 运行时只在主码为 `user_runtime_error` 时才计算并写出 `errorSubcode`（监管侧会忽略夹带的子码，所以直接看结果文件）。
+#[test]
+fn runtime_meta_carries_subcode_only_for_user_runtime_error() {
+    use std::io::Write;
+    let root = temp_root("stats-rt-meta-subcode");
+    for (i, (code, error_code, sub)) in [
+        ("throw new TypeError('x');", "user_runtime_error", Some("type_error")),
+        ("if (", "js_syntax_error", None),
+        ("setTimeout(() => null.x, 1); await new Promise((r) => setTimeout(r, 5000));", "unattributed_uncaught", None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let meta_path = root.join(format!("meta-{i}.json"));
+        let payload = json!({"kind": "code", "code": code, "metaPath": meta_path.to_string_lossy(),
+                             "returnPath": root.join("return.txt").to_string_lossy(), "nodeOptions": null});
+        let mut child = Command::new(common::node_exe())
+            .arg(common::runtime_path())
+            .env_remove("NODE_OPTIONS")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn runtime");
+        child.stdin.take().unwrap().write_all(payload.to_string().as_bytes()).unwrap();
+        child.wait().unwrap();
+        let meta: Value = serde_json::from_str(&fs::read_to_string(&meta_path).unwrap()).unwrap();
+        assert_eq!(meta["errorCode"], error_code, "{meta}");
+        assert_eq!(meta.get("errorSubcode").and_then(Value::as_str), sub, "{meta}");
+    }
+}
+
+/// 错误对象的属性读取会抛错时，三个错误出口仍写出结果文件：返回可读的降级文案，归因不变。
+#[test]
+fn hostile_error_getters_degrade_without_losing_the_result() {
+    let bad = |props: &[&str]| {
+        let defs: String =
+            props.iter().map(|p| format!("Object.defineProperty(e, '{p}', {{ get() {{ throw 1; }} }});")).collect();
+        format!("const e = new TypeError('msg'); {defs}")
+    };
+    let wait = "await new Promise((r) => setTimeout(r, 5000));";
+    let cases = [
+        (format!("{} throw e;", bad(&["name"])), "[error] Error: msg", "user_runtime_error"),
+        (format!("{} throw e;", bad(&["message"])), "[error] TypeError", "user_runtime_error"),
+        (format!("{} throw e;", bad(&["name", "message", "stack", "code"])), "[error] Error", "user_runtime_error"),
+        // 非 Error 值：检查表示和字符串转换都抛错
+        (
+            "throw { [require('util').inspect.custom]() { throw 1; }, toString() { throw 1; } };".into(),
+            "[error] unknown error",
+            "user_runtime_error",
+        ),
+        (
+            "const p = Proxy.revocable({}, {}); p.revoke(); throw p.proxy;".into(),
+            "[error] unknown error",
+            "user_runtime_error",
+        ),
+        (
+            format!("{} setTimeout(() => {{ throw e; }}, 1); {wait}", bad(&["name"])),
+            "[error] Error: msg",
+            "unattributed_uncaught",
+        ),
+        (format!("{} Promise.reject(e); {wait}", bad(&["name"])), "[error] Error: msg", "unattributed_uncaught"),
+    ];
+    let codes: Vec<&str> = cases.iter().map(|(c, ..)| c.as_str()).collect();
+    for h in Handshake::ALL {
+        let out = run_and_collect("stats-rt-getters", h, &[], &codes);
+        for ((code, text_prefix, error_code), (text, rec)) in cases.iter().zip(&out) {
+            assert!(text.starts_with(text_prefix), "{h:?} {code}\n{text}");
+            assert_eq!(rec["error_code"], *error_code, "{h:?} {code}\n{rec}");
+        }
+    }
 }

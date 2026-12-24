@@ -5,6 +5,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::Duration;
 
+use serde_json::json;
+
 use super::build_meta::{MAX_BUILD_ID_BYTES, format_git_build_id, is_valid_build_id};
 use super::cli::{IndexedRecord, LoadedStats, QueryOpts, build_json_report, render_text_summary};
 use super::metrics::nearest_rank_percentile;
@@ -13,8 +15,9 @@ use super::path::{
     validate_stats_dir_for_read,
 };
 use super::record::{
-    Blame, CallRecord, Confidence, ERROR_HEAD_MAX_BYTES, HelperStats, INPUT_PREVIEW_MAX_BYTES, MAX_LINE_BYTES, Outcome,
-    Stage, Tool, format_cwd_name, format_error_head, format_input_preview, normalize_exe, truncate_utf8,
+    Blame, CallRecord, Confidence, ERROR_HEAD_MAX_BYTES, ErrorSubcode, HelperStats, INPUT_PREVIEW_MAX_BYTES,
+    MAX_LINE_BYTES, Outcome, Stage, StashStats, Tool, format_cwd_name, format_error_head, format_input_preview,
+    normalize_exe, truncate_utf8,
 };
 use super::time::{
     RETENTION_DAYS, UtcTimestamp, days_in_month, is_month_expired, parse_month_file_name, parse_rfc3339_utc,
@@ -96,6 +99,132 @@ fn record_serialization_respects_4096_byte_hard_cap_and_utf8_truncation() {
     // 未知版本与非法 UTF-8 均返回 None
     assert!(CallRecord::from_json_bytes(br#"{"v":2,"ts":"2026-12-13T04:00:00Z","build":"0.1.0","tool":"run","outcome":"completed","blame":"ok","total_ms":1}"#).is_none());
     assert!(CallRecord::from_json_bytes(&[0xff, 0xfe, b'{']).is_none());
+}
+
+/// 取一条全可选字段齐备的 `user_runtime_error` 记录，`pad` 控制不可省略部分之外的行长。
+fn padded_record(pad: usize) -> CallRecord {
+    let mut rec = CallRecord::new_minimal(
+        "2026-12-13T04:00:00Z".into(),
+        "0.1.0".into(),
+        Tool::RunCode,
+        Outcome::Failed,
+        Blame::CallerCodeError,
+        42,
+    );
+    rec.error_code = Some("user_runtime_error".into());
+    rec.error_subcode = Some(ErrorSubcode::FsError);
+    rec.helpers = Some(HelperStats {
+        run: 9,
+        helper_bytes: 100,
+        queued: Some(1),
+        peak_concurrency: Some(8),
+        ..Default::default()
+    });
+    rec.stash = Some(StashStats { writes: 3, reads: 2, hits: 1, deletes: 0 });
+    rec.error_head = Some("ctx".into());
+    rec.clamped = vec!["x".repeat(pad)];
+    rec
+}
+
+/// 整行 4096 字节硬上限的四级降级：完整 → 去调试上下文 → 去排队/峰值/stash 埋点 → 只留核心字段；错误子码始终保留。
+/// 逐字节加长 `clamped`，四级必须依次出现，且每一级都只在上一级确实超限时才启用。
+#[test]
+fn serialize_line_degrades_in_four_levels_and_always_keeps_subcode() {
+    let mut levels: Vec<usize> = Vec::new();
+    for pad in 3_000..4_200 {
+        let line = padded_record(pad).serialize_line();
+        assert!(line.len() < MAX_LINE_BYTES, "pad={pad}: {} + 换行超限", line.len());
+        let back = CallRecord::from_json_bytes(line.as_bytes()).expect("降级后仍是合法 v1 记录");
+        assert_eq!(back.error_subcode, Some(ErrorSubcode::FsError), "pad={pad}");
+        assert_eq!(back.error_code.as_deref(), Some("user_runtime_error"), "pad={pad}");
+        let level = match (back.error_head.is_some(), back.stash.is_some(), back.helpers) {
+            (true, true, Some(h)) if h.queued == Some(1) && h.peak_concurrency == Some(8) => 1,
+            (false, true, Some(h)) if h.queued == Some(1) && h.peak_concurrency == Some(8) => 2,
+            (false, false, Some(h)) if h.queued.is_none() && h.peak_concurrency.is_none() && h.run == 9 => 3,
+            (false, false, None) => 4,
+            other => panic!("pad={pad}：不属于任何一级：{other:?}"),
+        };
+        assert_eq!(!back.clamped.is_empty(), level < 4, "pad={pad}");
+        // 刚跨进下一级的那一行，用上一级的写法恰好多 1 字节：下面用行长回弹证明没有提前降级
+        if levels.last() != Some(&level) {
+            levels.push(level);
+            if level > 1 {
+                assert_eq!(padded_record(pad - 1).serialize_line().len(), MAX_LINE_BYTES - 1, "第 {level} 级启用过早");
+            }
+        }
+    }
+    assert_eq!(levels, [1, 2, 3, 4]);
+}
+
+/// JSONL 往返与非法字段隔离：0 如实写出、缺失为 None；坏子码、坏 stash 只丢该字段；坏 queued/peak 丢整个 helpers。
+#[test]
+fn record_new_fields_roundtrip_and_isolate_corruption() {
+    let parse = |edit: &dyn Fn(&mut serde_json::Value)| {
+        let mut v: serde_json::Value = serde_json::from_str(&padded_record(1).serialize_line()).unwrap();
+        edit(&mut v);
+        CallRecord::from_json_bytes(v.to_string().as_bytes()).expect("新增字段损坏不得丢整条记录")
+    };
+    assert_eq!(parse(&|_| ()), padded_record(1));
+
+    // 0 与历史缺失可区分
+    let mut zero = padded_record(1);
+    zero.helpers = Some(HelperStats { queued: Some(0), peak_concurrency: Some(0), ..Default::default() });
+    let v: serde_json::Value = serde_json::from_str(&zero.serialize_line()).unwrap();
+    assert_eq!((&v["helpers"]["queued"], &v["helpers"]["peak_concurrency"]), (&json!(0), &json!(0)));
+    zero.helpers = Some(HelperStats::default());
+    let v: serde_json::Value = serde_json::from_str(&zero.serialize_line()).unwrap();
+    assert!(v["helpers"].get("queued").is_none() && v["helpers"].get("peak_concurrency").is_none(), "{v}");
+    assert_eq!(CallRecord::from_json_bytes(v.to_string().as_bytes()).unwrap().helpers, Some(HelperStats::default()));
+
+    // 八个子码全部往返；白名单外、非字符串、或跟在其他主码后面的一律丢弃
+    for code in [
+        "module_not_found",
+        "fs_error",
+        "syntax_error",
+        "type_error",
+        "reference_error",
+        "range_error",
+        "thrown_error",
+        "other",
+    ] {
+        let rec = parse(&|v| v["error_subcode"] = json!(code));
+        assert_eq!(rec.error_subcode.map(ErrorSubcode::as_str), Some(code));
+        let line: serde_json::Value = serde_json::from_str(&rec.serialize_line()).unwrap();
+        assert_eq!(line["error_subcode"], code);
+        let other_main = parse(&|v| {
+            v["error_subcode"] = json!(code);
+            v["error_code"] = json!("unattributed_uncaught");
+        });
+        assert_eq!(other_main.error_subcode, None, "{code}");
+    }
+    for bad in [json!("C:\\secret\\path"), json!("Fs_Error"), json!(""), json!(1), json!(null)] {
+        let rec = parse(&|v| v["error_subcode"] = bad.clone());
+        assert_eq!(rec, CallRecord { error_subcode: None, ..padded_record(1) }, "{bad}");
+    }
+
+    // stash：非对象、缺字段、非法值、hits > reads、全零都归一为 None，其余字段不受影响
+    for bad in [
+        json!("x"),
+        json!({"writes": 1, "reads": 1, "hits": 1}),
+        json!({"writes": -1, "reads": 1, "hits": 1, "deletes": 0}),
+        json!({"writes": 1.5, "reads": 1, "hits": 1, "deletes": 0}),
+        json!({"writes": 1, "reads": 1, "hits": 2, "deletes": 0}),
+        json!({"writes": 0, "reads": 0, "hits": 0, "deletes": 0}),
+    ] {
+        let rec = parse(&|v| v["stash"] = bad.clone());
+        assert_eq!(rec, CallRecord { stash: None, ..padded_record(1) }, "{bad}");
+    }
+
+    // queued/peak_concurrency 存在但不是非负整数：整个 helpers 视为损坏，记录其余部分保留
+    for key in ["queued", "peak_concurrency"] {
+        for bad in [json!(-1), json!("1"), json!(1.5), json!(null)] {
+            let rec = parse(&|v| v["helpers"][key] = bad.clone());
+            assert_eq!(rec, CallRecord { helpers: None, ..padded_record(1) }, "{key}={bad}");
+        }
+        let rec = parse(&|v| drop(v["helpers"].as_object_mut().unwrap().remove(key)));
+        let h = rec.helpers.expect("缺单个键按旧日志处理");
+        assert_eq!((h.queued.is_none(), h.peak_concurrency.is_none()), (key == "queued", key != "queued"));
+    }
 }
 
 #[test]
@@ -701,6 +830,7 @@ fn report_aggregation_encoding_expansion_hotspots_aux_flags_and_same_second_sort
         timed_out: 0,
         truncated: 0,
         helper_bytes: 1000,
+        ..Default::default()
     });
 
     let mut r1 = CallRecord::new_minimal(
@@ -731,6 +861,7 @@ fn report_aggregation_encoding_expansion_hotspots_aux_flags_and_same_second_sort
         timed_out: 1,
         truncated: 1,
         helper_bytes: 0,
+        ..Default::default()
     });
 
     let mut r2 = CallRecord::new_minimal(
@@ -928,5 +1059,278 @@ fn readme_stats_retention_matches_constant() {
             day_unit,
         );
         crate::config::doc_facts::assert_contains(doc, "stats CLI subcommand", "agy-ptc stats");
+    }
+}
+
+/// 把 JSONL 片段（只写与用例有关的字段）补齐核心字段后按真实读取路径解析，组成一份报表输入。
+fn loaded_from(records: &[serde_json::Value]) -> LoadedStats {
+    let records = records
+        .iter()
+        .enumerate()
+        .map(|(seq, extra)| {
+            let mut v = json!({"v":1,"ts":"2026-12-13T10:00:00Z","build":"0.1.0","tool":"run_code",
+                               "outcome":"completed","blame":"ok","total_ms":10});
+            v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            let record = CallRecord::from_json_bytes(v.to_string().as_bytes()).expect("fixture must parse");
+            IndexedRecord { epoch_secs: parse_rfc3339_utc(&record.ts).unwrap(), seq, record }
+        })
+        .collect();
+    LoadedStats { files_read: 1, records, skipped_bad_lines: 0 }
+}
+
+fn report_opts(args: &[&str]) -> QueryOpts {
+    QueryOpts::parse(args.iter().map(|s| s.to_string())).unwrap()
+}
+
+fn json_of(records: &[serde_json::Value], args: &[&str]) -> serde_json::Value {
+    build_json_report(&report_opts(args), &loaded_from(records), None, UtcTimestamp::from_epoch_secs(0), false)
+}
+
+fn text_of(records: &[serde_json::Value], args: &[&str]) -> String {
+    render_text_summary(&report_opts(args), &loaded_from(records), None, UtcTimestamp::from_epoch_secs(0), false)
+}
+
+/// `run + pwsh + bash` 合计为 `n` 的 helpers 对象（分散到三种命令上，验证按合计判定）。
+fn helpers_json(n: u64, helper_bytes: u64) -> serde_json::Value {
+    let (run, pwsh, bash) = match n {
+        0 => (0, 0, 0),
+        1 => (0, 1, 0),
+        n => (n - 2, 1, 1),
+    };
+    json!({"run": run, "pwsh": pwsh, "bash": bash, "non_zero": 0, "spawn_error": 0, "timed_out": 0,
+           "truncated": 0, "helper_bytes": helper_bytes})
+}
+
+/// `spill_sources` 逐桶与边界：每条落盘记录恰好进一个桶，五桶之和恒等于 `spilled`。
+#[test]
+fn spill_sources_classify_every_spill_into_exactly_one_bucket() {
+    let spill = |raw: u64, helpers: serde_json::Value| json!({"spilled": true, "raw_bytes": raw, "helpers": helpers});
+    let cases = [
+        ("run", json!({"spilled": true, "tool": "run", "raw_bytes": 9000})),
+        // run 优先于 helpers 形态
+        ("run", json!({"spilled": true, "tool": "run", "raw_bytes": 100, "helpers": helpers_json(1, 100)})),
+        // 缺 helpers（整段超时、旧日志）
+        ("other", json!({"spilled": true, "raw_bytes": 9000, "outcome": "timeout", "blame": "workload_limit"})),
+        ("other", json!({"spilled": true, "tool": "unknown", "raw_bytes": 100, "helpers": helpers_json(1, 100)})),
+        ("zero_helper", spill(9000, helpers_json(0, 0))),
+        // 单命令：闭区间 [0.85, 1.15]
+        ("other", spill(8499, helpers_json(1, 10_000))),
+        ("single_pass", spill(8500, helpers_json(1, 10_000))),
+        ("single_pass", spill(11_500, helpers_json(1, 10_000))),
+        ("other", spill(11_501, helpers_json(1, 10_000))),
+        // 多命令：只有下界
+        ("other", spill(8499, helpers_json(2, 10_000))),
+        ("multi_pass", spill(8500, helpers_json(2, 10_000))),
+        ("multi_pass", spill(1_000_000, helpers_json(5, 10_000))),
+        // 零分母与缺 raw_bytes
+        ("other", spill(9000, helpers_json(1, 0))),
+        ("other", spill(9000, helpers_json(3, 0))),
+        ("other", json!({"spilled": true, "helpers": helpers_json(1, 100)})),
+        ("other", json!({"spilled": true, "helpers": helpers_json(2, 100)})),
+        // 大整数不溢出
+        ("single_pass", spill(u64::MAX, helpers_json(1, u64::MAX))),
+        ("multi_pass", spill(u64::MAX, helpers_json(2, u64::MAX))),
+        // 命令数合计溢出时饱和，不回绕成 0
+        (
+            "multi_pass",
+            spill(
+                100,
+                json!({"run": u64::MAX, "pwsh": 1, "bash": 0, "non_zero": 0, "spawn_error": 0,
+                              "timed_out": 0, "truncated": 0, "helper_bytes": 100}),
+            ),
+        ),
+    ];
+    let mut want = json!({"run": 0, "zero_helper": 0, "single_pass": 0, "multi_pass": 0, "other": 0});
+    for (bucket, rec) in &cases {
+        let mut one = json!({"run": 0, "zero_helper": 0, "single_pass": 0, "multi_pass": 0, "other": 0});
+        one[bucket] = json!(1);
+        want[bucket] = json!(want[bucket].as_u64().unwrap() + 1);
+        assert_eq!(
+            json_of(std::slice::from_ref(rec), &["--json"])["summary"]["output_flags"]["spill_sources"],
+            one,
+            "{rec}"
+        );
+    }
+
+    // 合并后逐桶累加；没落盘的（含仅 spill_failed）不进桶，spill_rate 口径不变
+    let mut all: Vec<_> = cases.iter().map(|(_, r)| r.clone()).collect();
+    all.push(json!({"spill_failed": true, "raw_bytes": 9000, "helpers": helpers_json(0, 0)}));
+    let flags = json_of(&all, &["--json"])["summary"]["output_flags"].clone();
+    assert_eq!(flags["spill_sources"], want);
+    assert_eq!(flags["spilled"], cases.len());
+    assert_eq!(want.as_object().unwrap().values().map(|n| n.as_u64().unwrap()).sum::<u64>(), cases.len() as u64);
+    assert_eq!(flags["spill_rate"], 0.95, "19 / 20");
+}
+
+/// 排队/峰值与 stash 汇总：没有样本时为 0 / null，上报 0 算样本，只有一项的不算样本；文本只在有样本时展示。
+#[test]
+fn summary_reports_concurrency_and_stash_only_from_real_samples() {
+    let gauge = |queued: serde_json::Value, peak: serde_json::Value| {
+        let mut h = helpers_json(1, 100);
+        for (k, v) in [("queued", queued), ("peak_concurrency", peak)] {
+            if !v.is_null() {
+                h[k] = v;
+            }
+        }
+        json!({ "helpers": h })
+    };
+    let concurrency = |v: &serde_json::Value| {
+        let h = &v["summary"]["helpers"];
+        json!([h["concurrency_samples"], h["queued_calls"], h["queued_helpers_total"], h["peak_concurrency_max"]])
+    };
+    const LINES: [&str; 3] = ["子命令并发（样本=", "会话暂存 stash（样本=", "落盘来源："];
+
+    // 空样本：旧日志、只有其中一项的记录
+    let old = [gauge(json!(null), json!(null)), gauge(json!(5), json!(null)), gauge(json!(null), json!(7))];
+    let v = json_of(&old, &["--json"]);
+    assert_eq!(v["summary"]["helpers"]["samples"], 3);
+    assert_eq!(concurrency(&v), json!([0, 0, 0, null]));
+    assert_eq!(
+        v["summary"]["stash"],
+        json!({"samples": 0, "writes": 0, "reads": 0, "hits": 0, "deletes": 0, "hit_rate": null})
+    );
+    let text = text_of(&old, &[]);
+    assert!(LINES.iter().all(|l| !text.contains(l)), "{text}");
+
+    // 上报 0 是真实样本，峰值 0 不是 null
+    let zero = json_of(&[gauge(json!(0), json!(0))], &["--json"]);
+    assert_eq!(concurrency(&zero), json!([1, 0, 0, 0]));
+
+    // 只写不读：命中率没有分母
+    let write_only = json_of(&[json!({"stash": {"writes": 2, "reads": 0, "hits": 0, "deletes": 1}})], &["--json"]);
+    assert_eq!(
+        write_only["summary"]["stash"],
+        json!({"samples": 1, "writes": 2, "reads": 0, "hits": 0, "deletes": 1, "hit_rate": null})
+    );
+
+    let mixed = [
+        gauge(json!(0), json!(2)),
+        gauge(json!(3), json!(8)),
+        gauge(json!(4), json!(4)),
+        json!({"stash": {"writes": 1, "reads": 2, "hits": 1, "deletes": 0}}),
+        json!({"stash": {"writes": 0, "reads": 1, "hits": 1, "deletes": 3}}),
+        json!({"spilled": true, "helpers": helpers_json(0, 0)}),
+    ];
+    let v = json_of(&mixed, &["--json"]);
+    assert_eq!(concurrency(&v), json!([3, 2, 7, 8]));
+    assert_eq!(
+        v["summary"]["stash"],
+        json!({"samples": 2, "writes": 1, "reads": 3, "hits": 2, "deletes": 3, "hit_rate": 0.6667})
+    );
+    let text = text_of(&mixed, &[]);
+    for line in [
+        "子命令并发（样本=3）：有排队的调用=2，排队子命令=7，峰值并发=8",
+        "会话暂存 stash（样本=2）：writes=1, reads=3, hits=2, deletes=3（命中率=66.7%）",
+        "落盘来源：run=0, zero_helper=1, single_pass=0, multi_pass=0, other=0",
+    ] {
+        assert!(text.contains(line), "missing {line:?}:\n{text}");
+    }
+}
+
+/// `top_errors` 按 `(blame, error_code, error_subcode)` 拆桶后再截断；旧的无子码记录独立成桶且不带子码键。
+#[test]
+fn top_errors_split_user_runtime_error_by_subcode_before_limit() {
+    let user = |sub: Option<&str>| {
+        let mut v = json!({"outcome": "failed", "blame": "caller_code_error", "error_code": "user_runtime_error"});
+        if let Some(sub) = sub {
+            v["error_subcode"] = json!(sub);
+        }
+        v
+    };
+    let other = json!({"outcome": "failed", "blame": "caller_misuse", "error_code": "js_syntax_error",
+                       "error_subcode": "syntax_error"});
+    let mut records = vec![other.clone(), other];
+    for (sub, n) in [(Some("type_error"), 3), (Some("fs_error"), 2), (None, 2), (Some("other"), 1)] {
+        records.extend(vec![user(sub); n]);
+    }
+
+    let entry = |sub: Option<&str>, count: u64| {
+        let mut v = json!({"blame": "caller_code_error", "error_code": "user_runtime_error", "count": count});
+        if let Some(sub) = sub {
+            v["error_subcode"] = json!(sub);
+        }
+        v
+    };
+    // 同为 2 次：先按 blame、error_code，再按子码（无子码在前）；其他主码夹带的子码被忽略
+    let want = [
+        entry(Some("type_error"), 3),
+        entry(None, 2),
+        entry(Some("fs_error"), 2),
+        json!({"blame": "caller_misuse", "error_code": "js_syntax_error", "count": 2}),
+        entry(Some("other"), 1),
+    ];
+    assert_eq!(json_of(&records, &["--json"])["top_errors"], json!(want));
+    assert_eq!(json_of(&records, &["--json", "--limit", "3"])["top_errors"], json!(want[..3]));
+
+    let text = text_of(&records, &[]);
+    for line in [
+        "    - caller_code_error / user_runtime_error (type_error): 3\n",
+        "    - caller_code_error / user_runtime_error: 2\n",
+        "    - caller_code_error / user_runtime_error (fs_error): 2\n",
+        "    - caller_misuse / js_syntax_error: 2\n",
+    ] {
+        assert!(text.contains(line), "missing {line:?}:\n{text}");
+    }
+}
+
+/// 第 4 节降噪：默认文本先滤掉纯 `ok + unclean` 再截断并给一行提示；`--defects` 与两种 JSON 视图保留全部。
+#[test]
+fn default_excerpt_hides_ok_only_unclean_and_other_views_keep_them() {
+    let section = |records: &[serde_json::Value], args: &[&str]| {
+        let text = text_of(records, args);
+        text[text.find("【4.").expect("section 4")..].to_string()
+    };
+    let hint = |n: usize| format!("  另含 {n} 条仅带 unclean 标志的 ok 记录（使用 --defects 查看完整明细）\n");
+    let noise = json!({"unclean": true});
+    let defect = json!({"outcome": "failed", "blame": "env_setup", "error_code": "pwsh_not_found"});
+
+    // 0 条真实缺陷 + N 条噪音：仍说明"无"，并给提示
+    let s = section(&vec![noise.clone(); 3], &[]);
+    assert!(s.contains("无近期疑似插件/环境问题记录") && s.ends_with(&hint(3)), "{s}");
+    assert!(!s.contains("aux=unclean"), "{s}");
+
+    // 没有噪音就没有提示
+    let s = section(std::slice::from_ref(&defect), &[]);
+    assert!(s.contains("共 1 条，展示最近 1 条") && !s.contains("另含"), "{s}");
+
+    // 只隐藏纯 ok + unclean：带其他辅助标志的 ok、非 ok 的 unclean 都保留
+    let kept = [
+        json!({"unclean": true, "spill_failed": true}),
+        json!({"unclean": true, "job_release_failed": true}),
+        json!({"unclean": true, "pump_io_error": true}),
+        json!({"spill_failed": true}),
+        json!({"unclean": true, "outcome": "timeout", "blame": "workload_limit", "error_code": "timeout"}),
+        defect.clone(),
+    ];
+    let mut records = kept.to_vec();
+    records.push(noise.clone());
+    let s = section(&records, &[]);
+    assert!(s.contains("共 6 条，展示最近 6 条") && s.ends_with(&hint(1)), "{s}");
+    assert_eq!(s.matches("\n  - ").count(), 6, "{s}");
+    assert!(!s.contains("[ok_unclean]"), "{s}");
+    let s = section(&records, &["--defects"]);
+    assert!(s.contains("共 7 条，展示前 7 条") && !s.contains("另含"), "{s}");
+    assert_eq!(s.matches("[ok_unclean]").count(), 1, "{s}");
+    assert!(s.contains("| ok [ok_unclean] | - | aux=unclean\n"), "{s}");
+
+    // 先过滤再截断：12 条较新的噪音不得挤掉 11 条较早的真实缺陷
+    let mut records = vec![defect; 11];
+    records.extend(vec![noise; 12]);
+    for (args, shown) in [(&[][..], 10), (&["--limit", "4"][..], 4)] {
+        let s = section(&records, args);
+        assert!(s.contains(&format!("共 11 条，展示最近 {shown} 条")) && s.ends_with(&hint(12)), "{s}");
+        assert_eq!(s.matches("pwsh_not_found").count(), shown, "{s}");
+    }
+    assert_eq!(section(&records, &["--defects", "--limit", "15"]).matches("[ok_unclean]").count(), 12);
+    // JSON 不过滤：同秒按 seq 倒序，先看到全部噪音；上限分别为 min(limit, 10) 与 limit
+    for (args, ok, total) in [(&["--json"][..], 10, 10), (&["--json", "--defects", "--limit", "20"][..], 12, 20)] {
+        let v = json_of(&records, args);
+        let blames: Vec<&str> = v["defects"].as_array().unwrap().iter().map(|d| d["blame"].as_str().unwrap()).collect();
+        assert_eq!(blames.len(), total, "{args:?}");
+        assert!(
+            blames[..ok].iter().all(|b| *b == "ok") && blames[ok..].iter().all(|b| *b == "env_setup"),
+            "{blames:?}"
+        );
+        assert!(!v.to_string().contains("ok_unclean"), "JSON 契约不带文本标注");
     }
 }

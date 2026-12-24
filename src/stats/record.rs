@@ -259,6 +259,75 @@ impl Stage {
     }
 }
 
+/// `user_runtime_error` 的受控细分（JSONL `error_subcode` 字段，封闭白名单，不含任何错误原文）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ErrorSubcode {
+    ModuleNotFound,
+    FsError,
+    SyntaxError,
+    TypeError,
+    ReferenceError,
+    RangeError,
+    ThrownError,
+    Other,
+}
+
+impl ErrorSubcode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ErrorSubcode::ModuleNotFound => "module_not_found",
+            ErrorSubcode::FsError => "fs_error",
+            ErrorSubcode::SyntaxError => "syntax_error",
+            ErrorSubcode::TypeError => "type_error",
+            ErrorSubcode::ReferenceError => "reference_error",
+            ErrorSubcode::RangeError => "range_error",
+            ErrorSubcode::ThrownError => "thrown_error",
+            ErrorSubcode::Other => "other",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "module_not_found" => Some(ErrorSubcode::ModuleNotFound),
+            "fs_error" => Some(ErrorSubcode::FsError),
+            "syntax_error" => Some(ErrorSubcode::SyntaxError),
+            "type_error" => Some(ErrorSubcode::TypeError),
+            "reference_error" => Some(ErrorSubcode::ReferenceError),
+            "range_error" => Some(ErrorSubcode::RangeError),
+            "thrown_error" => Some(ErrorSubcode::ThrownError),
+            "other" => Some(ErrorSubcode::Other),
+            _ => None,
+        }
+    }
+}
+
+/// `store()`/`load()` 成功次数（JSONL `stash` 对象，全零时省略；不含键名和内容）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StashStats {
+    pub writes: u64,
+    pub reads: u64,
+    pub hits: u64,
+    pub deletes: u64,
+}
+
+impl StashStats {
+    fn to_json(self) -> Value {
+        json!({ "writes": self.writes, "reads": self.reads, "hits": self.hits, "deletes": self.deletes })
+    }
+
+    /// 非对象、缺字段、非法值或 `hits > reads` 视为损坏；全零等同没有。
+    fn from_json(v: &Value) -> Option<Self> {
+        let obj = v.as_object()?;
+        let s = StashStats {
+            writes: obj.get("writes")?.as_u64()?,
+            reads: obj.get("reads")?.as_u64()?,
+            hits: obj.get("hits")?.as_u64()?,
+            deletes: obj.get("deletes")?.as_u64()?,
+        };
+        (s.hits <= s.reads && s != StashStats::default()).then_some(s)
+    }
+}
+
 /// `run_code` 内子命令辅助统计（JSONL `helpers` 对象，供后续票填充与汇总）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct HelperStats {
@@ -270,11 +339,20 @@ pub struct HelperStats {
     pub timed_out: u64,
     pub truncated: u64,
     pub helper_bytes: u64,
+    /// 进过等待队列的命令数；`Some(0)` 是真实的 0，`None` 表示旧日志没有这一项。
+    pub queued: Option<u64>,
+    /// 同时占用槽位数的最大值；`None` 含义同上。
+    pub peak_concurrency: Option<u64>,
 }
 
 impl HelperStats {
+    /// `run`、`pwsh`、`bash` 三种命令的合计。
+    pub(super) fn total_commands(&self) -> u64 {
+        self.run.saturating_add(self.pwsh).saturating_add(self.bash)
+    }
+
     fn to_json(self) -> Value {
-        json!({
+        let mut v = json!({
             "run": self.run,
             "pwsh": self.pwsh,
             "bash": self.bash,
@@ -283,11 +361,22 @@ impl HelperStats {
             "timed_out": self.timed_out,
             "truncated": self.truncated,
             "helper_bytes": self.helper_bytes,
-        })
+        });
+        for (k, n) in [("queued", self.queued), ("peak_concurrency", self.peak_concurrency)] {
+            if let Some(n) = n {
+                v[k] = Value::from(n);
+            }
+        }
+        v
     }
 
     fn from_json(v: &Value) -> Option<Self> {
         let obj = v.as_object()?;
+        // 缺失是旧日志；存在但不是非负整数时整个对象视为损坏
+        let optional = |k: &str| match obj.get(k) {
+            None => Some(None),
+            Some(n) => n.as_u64().map(Some),
+        };
         Some(HelperStats {
             run: obj.get("run")?.as_u64()?,
             pwsh: obj.get("pwsh")?.as_u64()?,
@@ -297,6 +386,8 @@ impl HelperStats {
             timed_out: obj.get("timed_out")?.as_u64()?,
             truncated: obj.get("truncated")?.as_u64()?,
             helper_bytes: obj.get("helper_bytes")?.as_u64()?,
+            queued: optional("queued")?,
+            peak_concurrency: optional("peak_concurrency")?,
         })
     }
 }
@@ -314,6 +405,7 @@ pub struct CallRecord {
 
     // 可选/条件字段（无值或不适用时省略）
     pub error_code: Option<String>,
+    pub error_subcode: Option<ErrorSubcode>,
     pub stage: Option<Stage>,
     pub confidence: Option<Confidence>,
     pub os_error: Option<u32>,
@@ -337,6 +429,7 @@ pub struct CallRecord {
     pub code_bytes: Option<u64>,
     pub code_lines: Option<u64>,
     pub helpers: Option<HelperStats>,
+    pub stash: Option<StashStats>,
     pub error_line: Option<u32>,
 
     // 显式调试上下文字段（默认绝不落盘）
@@ -357,6 +450,7 @@ impl CallRecord {
             blame,
             total_ms,
             error_code: None,
+            error_subcode: None,
             stage: None,
             confidence: None,
             os_error: None,
@@ -380,6 +474,7 @@ impl CallRecord {
             code_bytes: None,
             code_lines: None,
             helpers: None,
+            stash: None,
             error_line: None,
             cwd_name: None,
             error_head: None,
@@ -390,6 +485,11 @@ impl CallRecord {
     /// 是否带有需要归入缺陷视图的独立辅助异常标志。
     pub fn has_aux_anomaly(&self) -> bool {
         self.unclean || self.spill_failed || self.job_release_failed || self.pump_io_error
+    }
+
+    /// 是否只是"正常完成但有单条命令超时"：默认文本摘录据此降噪，`--defects` 与 JSON 视图不受影响。
+    pub fn is_ok_only_unclean(&self) -> bool {
+        self.blame == Blame::Ok && self.unclean && !self.spill_failed && !self.job_release_failed && !self.pump_io_error
     }
 
     /// 显式开启调试开关后，是否满足上下文捕获条件（非 `ok` 或带辅助异常标志）。
@@ -405,21 +505,19 @@ impl CallRecord {
     }
 
     /// 按 4096 字节整行硬上限（含末尾 `\n`）序列化为单行 JSON（不含末尾 `\n`）。
-    /// 超限时先省略调试上下文，仍超则丢弃可选字段以确保核心字段完整落盘。
+    /// 超限时依次省略：调试上下文 → 排队/峰值/stash 埋点 → 全部可选字段，核心字段始终完整落盘。
     pub fn serialize_line(&self) -> String {
         let max_json_bytes = MAX_LINE_BYTES - 1;
-        let full = self.to_json_string(true, true);
-        if full.len() <= max_json_bytes {
-            return full;
+        for (context, gauges) in [(true, true), (false, true), (false, false)] {
+            let line = self.to_json_string(context, gauges, true);
+            if line.len() <= max_json_bytes {
+                return line;
+            }
         }
-        let no_ctx = self.to_json_string(false, true);
-        if no_ctx.len() <= max_json_bytes {
-            return no_ctx;
-        }
-        self.to_json_string(false, false)
+        self.to_json_string(false, false, false)
     }
 
-    fn to_json_string(&self, include_context: bool, include_optional: bool) -> String {
+    fn to_json_string(&self, include_context: bool, include_gauges: bool, include_optional: bool) -> String {
         let mut obj = Map::new();
         obj.insert("v".into(), Value::from(self.v));
         obj.insert("ts".into(), Value::from(self.ts.as_str()));
@@ -431,6 +529,9 @@ impl CallRecord {
 
         if let Some(code) = &self.error_code {
             obj.insert("error_code".into(), Value::from(truncate_utf8(code, 64)));
+        }
+        if let Some(sub) = self.error_subcode {
+            obj.insert("error_subcode".into(), Value::from(sub.as_str()));
         }
         if let Some(stage) = self.stage {
             obj.insert("stage".into(), Value::from(stage.as_str()));
@@ -488,8 +589,14 @@ impl CallRecord {
             if let Some(cl) = self.code_lines {
                 obj.insert("code_lines".into(), Value::from(cl));
             }
-            if let Some(h) = self.helpers {
+            if let Some(mut h) = self.helpers {
+                if !include_gauges {
+                    (h.queued, h.peak_concurrency) = (None, None);
+                }
                 obj.insert("helpers".into(), h.to_json());
+            }
+            if let Some(s) = self.stash.filter(|_| include_gauges) {
+                obj.insert("stash".into(), s.to_json());
             }
             if let Some(line) = self.error_line {
                 obj.insert("error_line".into(), Value::from(line));
@@ -534,6 +641,10 @@ impl CallRecord {
 
         let mut rec = CallRecord::new_minimal(ts, build, tool, outcome, blame, total_ms);
         rec.error_code = obj.get("error_code").and_then(Value::as_str).map(str::to_string);
+        // 子码只跟 `user_runtime_error` 走；白名单外的值置空，防止被改过的日志带入原文
+        if rec.error_code.as_deref() == Some("user_runtime_error") {
+            rec.error_subcode = obj.get("error_subcode").and_then(Value::as_str).and_then(ErrorSubcode::parse);
+        }
         rec.stage = obj.get("stage").and_then(Value::as_str).and_then(Stage::parse);
         rec.confidence = obj.get("confidence").and_then(Value::as_str).and_then(Confidence::parse);
         rec.os_error = obj.get("os_error").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok());
@@ -559,6 +670,7 @@ impl CallRecord {
         rec.code_bytes = obj.get("code_bytes").and_then(Value::as_u64);
         rec.code_lines = obj.get("code_lines").and_then(Value::as_u64);
         rec.helpers = obj.get("helpers").and_then(HelperStats::from_json);
+        rec.stash = obj.get("stash").and_then(StashStats::from_json);
         rec.error_line = obj.get("error_line").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok());
         rec.cwd_name = obj.get("cwd_name").and_then(Value::as_str).map(str::to_string);
         rec.error_head = obj.get("error_head").and_then(Value::as_str).map(str::to_string);

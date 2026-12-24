@@ -196,6 +196,19 @@ impl FaultKind {
     }
 }
 
+/// `user_runtime_error` 的受控细分（ADR 0001：与 `stats::record::ErrorSubcode` 同形，由 `mcp` 映射）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ErrorSubcode {
+    ModuleNotFound,
+    FsError,
+    SyntaxError,
+    TypeError,
+    ReferenceError,
+    RangeError,
+    ThrownError,
+    Other,
+}
+
 /// 非 `ok` 执行的结构化故障描述。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Fault {
@@ -203,11 +216,13 @@ pub struct Fault {
     pub stage: FaultStage,
     pub os_error: Option<u32>,
     pub error_line: Option<u32>,
+    /// 仅 `FaultKind::UserRuntimeError` 时可能有值。
+    pub error_subcode: Option<ErrorSubcode>,
 }
 
 impl Fault {
     pub fn new(kind: FaultKind, stage: FaultStage) -> Self {
-        Fault { kind, stage, os_error: None, error_line: None }
+        Fault { kind, stage, os_error: None, error_line: None, error_subcode: None }
     }
 
     pub fn with_os_error(mut self, os_error: Option<u32>) -> Self {
@@ -232,6 +247,19 @@ pub struct HelperStats {
     pub timed_out: u64,
     pub truncated: u64,
     pub helper_bytes: u64,
+    /// 进过等待队列的命令数；旧运行时没有上报时为 None。
+    pub queued: Option<u64>,
+    /// 同时占用槽位数的最大值；旧运行时没有上报时为 None。
+    pub peak_concurrency: Option<u64>,
+}
+
+/// `store()`/`load()` 成功次数（与 `stats::record::StashStats` 同形，零反向依赖）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StashStats {
+    pub writes: u64,
+    pub reads: u64,
+    pub hits: u64,
+    pub deletes: u64,
 }
 
 /// 一次执行的结果。
@@ -253,6 +281,8 @@ pub struct Execution {
     pub pump_io_error: bool,
     /// `run_code` 内子命令辅助统计。
     pub helpers: Option<HelperStats>,
+    /// 会话暂存成功次数；没用过暂存时为 None。
+    pub stash: Option<StashStats>,
     /// 结构化故障描述（`Completed`/`Exited` 为 `None`）。
     pub fault: Option<Fault>,
 }
@@ -283,6 +313,7 @@ impl Execution {
             job_release_failed: false,
             pump_io_error: false,
             helpers: None,
+            stash: None,
             fault: None,
         }
     }

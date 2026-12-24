@@ -5,7 +5,7 @@
 
 use serde_json::{Value, json};
 
-use super::record::{Blame, CallRecord, Confidence, HelperStats, Outcome, Tool};
+use super::record::{Blame, CallRecord, Confidence, HelperStats, Outcome, StashStats, Tool};
 
 /// 十进制大输出阈值（50,000 B），用于大输出计数与分层缩减率口径。
 const LARGE_BYTES_THRESHOLD: u64 = 50_000;
@@ -66,6 +66,38 @@ pub(super) struct HelpersMetrics {
     pub(super) active_p50_per_run_code: Option<u64>,
     pub(super) single_run_passthrough: u64,
     pub(super) single_run_passthrough_ratio: Option<f64>,
+    pub(super) concurrency: ConcurrencyMetrics,
+}
+
+/// 子命令排队与峰值并发；只统计 `queued` 与 `peak_concurrency` 都上报过的调用（`Some(0)` 也算）。
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct ConcurrencyMetrics {
+    pub(super) samples: u64,
+    pub(super) queued_calls: u64,
+    pub(super) queued_helpers_total: u64,
+    pub(super) peak_max: Option<u64>,
+}
+
+/// 会话暂存 `store()`/`load()` 成功次数汇总（`summary.stash`）。
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct StashMetrics {
+    pub(super) samples: u64,
+    pub(super) totals: StashStats,
+}
+
+impl StashMetrics {
+    fn record(&mut self, s: StashStats) {
+        self.samples += 1;
+        self.totals.writes = self.totals.writes.saturating_add(s.writes);
+        self.totals.reads = self.totals.reads.saturating_add(s.reads);
+        self.totals.hits = self.totals.hits.saturating_add(s.hits);
+        self.totals.deletes = self.totals.deletes.saturating_add(s.deletes);
+    }
+
+    /// 命中率 `hits / reads`；没有读取时为 `None`。
+    pub(super) fn hit_rate(&self) -> Option<f64> {
+        round_ratio4_u128(u128::from(self.totals.hits), u128::from(self.totals.reads))
+    }
 }
 
 /// 渲染前后字节对比与全插件返回字节分布（`summary.render_bytes`）。
@@ -113,6 +145,32 @@ pub(super) struct OutputFlagsMetrics {
     pub(super) spill_rate: Option<f64>,
     pub(super) large_raw_50kb: u64,
     pub(super) run_code_large_raw_50kb: u64,
+    pub(super) spill_sources: SpillSources,
+}
+
+/// 落盘来源五桶（`summary.output_flags.spill_sources`），之和恒等于 `spilled`。
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct SpillSources {
+    pub(super) run: u64,
+    pub(super) zero_helper: u64,
+    pub(super) single_pass: u64,
+    pub(super) multi_pass: u64,
+    pub(super) other: u64,
+}
+
+impl SpillSources {
+    /// 按工具、子命令数和 `raw / helper` 比例归入唯一一桶；只对已落盘的记录调用。
+    fn record(&mut self, r: &CallRecord) {
+        let raw = r.raw_bytes.unwrap_or(0);
+        let bucket = match (r.tool, r.helpers.map(|h| (h.total_commands(), h.helper_bytes))) {
+            (Tool::Run, _) => &mut self.run,
+            (Tool::RunCode, Some((0, _))) => &mut self.zero_helper,
+            (Tool::RunCode, Some((1, helper))) if is_passthrough_ratio(raw, helper) => &mut self.single_pass,
+            (Tool::RunCode, Some((2.., helper))) if is_at_least_85pct(raw, helper) => &mut self.multi_pass,
+            _ => &mut self.other,
+        };
+        *bucket += 1;
+    }
 }
 
 /// 耗时分位与长任务/非排队整段超时统计（`summary.latency_ms`）。
@@ -189,6 +247,7 @@ pub(super) struct CoreMetrics {
     pub(super) output_flags: OutputFlagsMetrics,
     pub(super) latency: LatencyMetrics,
     pub(super) blame: BlameMetrics,
+    pub(super) stash: StashMetrics,
 }
 
 impl CoreMetrics {
@@ -225,6 +284,7 @@ struct HelpersAccumulator {
     ok_counts: Vec<u64>,
     active_counts: Vec<u64>,
     single_run_passthrough: u64,
+    concurrency: ConcurrencyMetrics,
 }
 
 impl HelpersAccumulator {
@@ -238,8 +298,15 @@ impl HelpersAccumulator {
         self.totals.timed_out = self.totals.timed_out.saturating_add(h.timed_out);
         self.totals.truncated = self.totals.truncated.saturating_add(h.truncated);
         self.totals.helper_bytes = self.totals.helper_bytes.saturating_add(h.helper_bytes);
+        if let (Some(queued), Some(peak)) = (h.queued, h.peak_concurrency) {
+            let c = &mut self.concurrency;
+            c.samples += 1;
+            c.queued_calls += u64::from(queued > 0);
+            c.queued_helpers_total = c.queued_helpers_total.saturating_add(queued);
+            c.peak_max = c.peak_max.max(Some(peak));
+        }
         if is_ok_outcome {
-            let count = h.run.saturating_add(h.pwsh).saturating_add(h.bash);
+            let count = h.total_commands();
             self.ok_samples += 1;
             self.ok_counts.push(count);
             match count {
@@ -266,7 +333,7 @@ impl HelpersAccumulator {
     }
 
     fn finish(mut self) -> HelpersMetrics {
-        let calls_total = self.totals.run.saturating_add(self.totals.pwsh).saturating_add(self.totals.bash);
+        let calls_total = self.totals.total_commands();
         let avg_per_run_code = if self.samples > 0 {
             Some(((calls_total as f64 / self.samples as f64) * 100.0).round() / 100.0)
         } else {
@@ -292,6 +359,7 @@ impl HelpersAccumulator {
                 u128::from(self.single_run_passthrough),
                 u128::from(self.ok_samples),
             ),
+            concurrency: self.concurrency,
         }
     }
 }
@@ -414,6 +482,7 @@ struct OutputFlagsAccumulator {
     return_truncated: u64,
     large_raw_50kb: u64,
     run_code_large_raw_50kb: u64,
+    spill_sources: SpillSources,
 }
 
 impl OutputFlagsAccumulator {
@@ -434,6 +503,7 @@ impl OutputFlagsAccumulator {
         }
         if r.spilled {
             self.spilled += 1;
+            self.spill_sources.record(r);
         }
         if r.spill_truncated {
             self.spill_truncated += 1;
@@ -457,6 +527,7 @@ impl OutputFlagsAccumulator {
             spill_rate: round_ratio4_u128(u128::from(self.spilled), u128::from(total_calls)),
             large_raw_50kb: self.large_raw_50kb,
             run_code_large_raw_50kb: self.run_code_large_raw_50kb,
+            spill_sources: self.spill_sources,
         }
     }
 }
@@ -517,6 +588,7 @@ pub(super) struct CoreMetricsAccumulator {
     flags: OutputFlagsAccumulator,
     latency: LatencyAccumulator,
     blame: BlameMetrics,
+    stash: StashMetrics,
 }
 
 impl CoreMetricsAccumulator {
@@ -539,6 +611,9 @@ impl CoreMetricsAccumulator {
                     self.helpers.record(h, is_ok_outcome, r.raw_bytes);
                     self.filter.record(h.helper_bytes, is_ok_outcome, r.raw_bytes, r.returned_bytes);
                 }
+                if let Some(s) = r.stash {
+                    self.stash.record(s);
+                }
             }
             Tool::Run => self.run_calls += 1,
             Tool::Unknown => self.unknown_calls += 1,
@@ -559,6 +634,7 @@ impl CoreMetricsAccumulator {
             output_flags: self.flags.finish(total_calls),
             latency: self.latency.finish(total_calls),
             blame: self.blame,
+            stash: self.stash,
         }
     }
 }
@@ -585,12 +661,12 @@ fn round_mean_u64(sum: u128, count: u64) -> Option<u64> {
 
 /// 疑似透传比例判断（`raw / helper ∈ [85%, 115%]`），使用 `u128` 整数乘法防止 `u64` 溢出。
 fn is_passthrough_ratio(raw_bytes: u64, helper_bytes: u64) -> bool {
-    if helper_bytes == 0 {
-        return false;
-    }
-    let lhs = u128::from(raw_bytes) * 100;
-    let h = u128::from(helper_bytes);
-    lhs >= h * 85 && lhs <= h * 115
+    is_at_least_85pct(raw_bytes, helper_bytes) && u128::from(raw_bytes) * 100 <= u128::from(helper_bytes) * 115
+}
+
+/// 近似全量输出判断（`raw / helper >= 85%`，分母为 0 时不成立），使用 `u128` 整数乘法防止 `u64` 溢出。
+fn is_at_least_85pct(raw_bytes: u64, helper_bytes: u64) -> bool {
+    helper_bytes > 0 && u128::from(raw_bytes) * 100 >= u128::from(helper_bytes) * 85
 }
 
 /// 输出缩减比例判断（`raw / helper < 80%`），使用 `u128` 整数乘法防止 `u64` 溢出。
