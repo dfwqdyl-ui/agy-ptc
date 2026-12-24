@@ -163,6 +163,7 @@ fn command_timeout_kills_only_its_tree_then_whole_job_at_end() {
 
 /// 断链孙进程：命令经 `cmd /c start /b` 派生的孙进程（cmd 已退出，父子链断开）在单条命令超时时被 taskkill 漏掉，
 /// 程序结束时随整个 Job 被清理。
+/// 单条超时给 8 秒：孙进程必须在超时前起来，否则会和父进程一起被杀；原先给 3 秒，在 CI 上误报过。
 #[test]
 fn broken_chain_grandchild_survives_taskkill_but_not_the_end() {
     for h in Handshake::ALL {
@@ -171,7 +172,7 @@ fn broken_chain_grandchild_survives_taskkill_but_not_the_end() {
         let mut c = Client::connect(h);
         let code = format!(
             r#"{ALL_DEAD_JS}{gate}
-            const p = run(process.execPath, [{broken}, {mid}, {gc}], {{ timeoutMs: 3000 }});
+            const p = run(process.execPath, [{broken}, {mid}, {gc}], {{ timeoutMs: 8000 }});
             const r = await p;
             const midDead = await allDead([{mid}]);
             await waitGo();
