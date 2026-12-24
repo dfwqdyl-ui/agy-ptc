@@ -443,6 +443,42 @@ fn bash_script_exists_only_while_holding_a_slot() {
     }
 }
 
+/// 临时脚本写到一半失败（如磁盘写满）：残留的脚本先删掉、再把槽位交给下一条，错误码仍是 bash_script_io_error。
+#[test]
+fn half_written_bash_script_is_removed_before_the_slot_is_released() {
+    if common::git_bash().is_none() {
+        return;
+    }
+    for h in Handshake::ALL {
+        let mut c = Case::new(h, "hq-bash-io", Some("1"));
+        let args = c.args(
+            r#"const write = fs.writeFileSync;
+            fs.writeFileSync = (f, data, opts) => {
+              if (!String(f).endsWith(".sh")) return write(f, data, opts);
+              fs.writeFileSync = write;
+              write(f, data.slice(0, 3), opts);
+              throw new Error("disk full");
+            };
+            const failed = bash("echo x").then(() => null, (e) => e);
+            const next = bash('ls "$(dirname "$0")" | wc -l');
+            const err = await failed;
+            write(path.join(DIR, "seen"), (await next).stdout.trim());
+            throw err;"#,
+        );
+        let (text, is_error) = c.client.call_text("run_code", args);
+        assert!(is_error && text.contains("disk full"), "{h:?}: {text}");
+        assert_eq!(std::fs::read_to_string(c.dir.join("seen")).unwrap(), "1", "{h:?}: 下一条命令看到了残留脚本");
+        assert_eq!(common::names_in(&c.temp.join("bash-scripts")), Vec::<String>::new(), "{h:?}");
+        let s = c.stats();
+        assert_eq!((&s["bash"], &s["spawnError"], &s["queued"]), (&json!(2), &json!(1), &json!(1)), "{h:?}: {s}");
+        assert!(
+            wait_until(Duration::from_secs(5), || read_error_codes(&c._root) == ["bash_script_io_error"]),
+            "{h:?}: {:?}",
+            read_error_codes(&c._root)
+        );
+    }
+}
+
 /// 注册表里的 Git 安装根只查一次：多次 bash() 不重复派生 reg.exe。
 #[test]
 fn bash_queries_the_registry_only_once() {
@@ -481,6 +517,40 @@ fn queued_commands_never_start_after_the_result_is_committed() {
         assert!(!c.dir.join("unhandled").exists(), "{h:?}");
         let s = c.stats();
         assert_eq!((&s["run"], &s["bash"], &s["spawnError"]), (&json!(1), &json!(0), &json!(0)), "{h:?}: {s}");
+    }
+}
+
+/// 结果提交后才调用的 run()/pwsh()/bash()：不校验、不定位（不派生 reg.exe），返回的 Promise 永不结束，也不拒绝。
+#[test]
+fn calls_made_after_the_result_is_committed_never_settle() {
+    for h in Handshake::ALL {
+        let mut c = Case::new(h, "hq-late", None);
+        let id = c.start(
+            r#"const cp = require("node:child_process");
+            const log = { calls: 0, settled: [], spawnSync: 0 };
+            process.on("exit", () => fs.writeFileSync(path.join(DIR, "log.json"), JSON.stringify(log)));
+            const late = () => {
+              const spawnSync = cp.spawnSync;
+              cp.spawnSync = (...a) => { log.spawnSync++; return spawnSync(...a); };
+              process.env.PATH = "";
+              for (const call of [
+                () => run(""), () => run("x", "y"), () => run("x", [], { timeoutMs: -1 }), () => run("agy-ptc-no-such-program"),
+                () => pwsh(1), () => pwsh("1", { timeoutMs: -1 }), () => pwsh("x".repeat(20000)),
+                () => bash(1), () => bash("true"), () => bash("true", { timeoutMs: -1 }),
+              ]) {
+                log.calls++;
+                const note = () => log.settled.push(String(call));
+                call().then(note, note);
+              }
+            };
+            const write = process.stdout.write.bind(process.stdout);
+            // 运行时提交结果后要等空写的回调才退出：在这段时间里调用
+            process.stdout.write = (s, cb) => (s === "" ? (late(), setTimeout(cb, 500), true) : write(s, cb));
+            return "done";"#,
+        );
+        assert_eq!(c.finish(id), ("done".to_string(), false), "{h:?}");
+        let log: Value = serde_json::from_str(&std::fs::read_to_string(c.dir.join("log.json")).unwrap()).unwrap();
+        assert_eq!(log, json!({ "calls": 10, "settled": [], "spawnSync": 0 }), "{h:?}");
     }
 }
 

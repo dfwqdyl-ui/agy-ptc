@@ -11,7 +11,7 @@ use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::time::SystemTime;
 
-use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT};
 
 use crate::{config, supervisor};
 
@@ -70,9 +70,11 @@ fn plain_dir(path: &Path) -> Option<Metadata> {
 }
 
 /// 会话是否还有所有者。所有者独占打开 `.owner.lock` 直到退出；除了文件不存在，打不开就当作有。
-/// 探测句柄在返回前关闭，否则接下来删不掉这个目录。
+/// 它是符号链接时只打开链接本身，不看目标。探测句柄在返回前关闭，否则接下来删不掉这个目录。
 fn has_owner(session: &Path) -> bool {
-    match OpenOptions::new().read(true).share_mode(0).open(session.join(supervisor::OWNER_LOCK)) {
+    let mut options = OpenOptions::new();
+    options.read(true).share_mode(0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    match options.open(session.join(supervisor::OWNER_LOCK)) {
         Ok(_) => false,
         Err(e) => e.kind() != ErrorKind::NotFound,
     }

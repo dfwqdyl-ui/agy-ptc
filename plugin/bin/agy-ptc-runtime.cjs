@@ -1,4 +1,4 @@
-// agy-ptc-runtime version=0.1.0 source-hash=83a7c3661cda2264
+// agy-ptc-runtime version=0.1.0 source-hash=a83cf9f2b0a63137
 "use strict";
 var __getOwnPropNames = Object.getOwnPropertyNames;
 var __commonJS = (cb, mod) => function __require() {
@@ -1186,6 +1186,8 @@ var require_helper = __commonJS({
       });
     }
     function run(file, args, opts) {
+      if (closed) return new Promise(() => {
+      });
       let timeoutMs;
       try {
         timeoutMs = commandTimeout(opts, "run");
@@ -1337,6 +1339,8 @@ var require_helper = __commonJS({
       );
     }
     function pwsh(script, opts) {
+      if (closed) return new Promise(() => {
+      });
       if (typeof script !== "string") {
         return Promise.reject(tagError(new TypeError("pwsh: script must be a string"), "helper_invalid_args"));
       }
@@ -1446,6 +1450,8 @@ var require_helper = __commonJS({
       throw tagError(new Error(BASH_NOT_FOUND), "bash_not_found");
     }
     function bash(script, opts) {
+      if (closed) return new Promise(() => {
+      });
       if (typeof script !== "string") {
         return Promise.reject(tagError(new TypeError("bash: script must be a string"), "helper_invalid_args"));
       }
@@ -1475,13 +1481,13 @@ var require_helper = __commonJS({
       }
       return withSlot("bash", async () => {
         try {
-          fs.mkdirSync(config.scriptDir, { recursive: true });
-          fs.writeFileSync(file, script.replace(/\r\n?/g, "\n"), { flag: "wx" });
-        } catch (e) {
-          stats.spawnError++;
-          throw tagError(e, "bash_script_io_error");
-        }
-        try {
+          try {
+            fs.mkdirSync(config.scriptDir, { recursive: true });
+            fs.writeFileSync(file, script.replace(/\r\n?/g, "\n"), { flag: "wx" });
+          } catch (e) {
+            stats.spawnError++;
+            throw tagError(e, "bash_script_io_error");
+          }
           return await collect(prepared, timeoutMs);
         } finally {
           try {

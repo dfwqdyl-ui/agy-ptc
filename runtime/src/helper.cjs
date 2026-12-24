@@ -318,6 +318,7 @@ function killTree(child) {
 }
 
 function run(file, args, opts) {
+  if (closed) return new Promise(() => {}); // 结果已提交：不校验、不定位，同 withSlot
   let timeoutMs;
   try {
     timeoutMs = commandTimeout(opts, 'run');
@@ -491,6 +492,7 @@ function locatePwsh() {
 }
 
 function pwsh(script, opts) {
+  if (closed) return new Promise(() => {}); // 结果已提交：不校验、不定位，同 withSlot
   if (typeof script !== 'string') {
     return Promise.reject(tagError(new TypeError('pwsh: script must be a string'), 'helper_invalid_args'));
   }
@@ -621,6 +623,7 @@ function locateBash() {
 }
 
 function bash(script, opts) {
+  if (closed) return new Promise(() => {}); // 结果已提交：不校验、不定位，同 withSlot
   if (typeof script !== 'string') {
     return Promise.reject(tagError(new TypeError('bash: script must be a string'), 'helper_invalid_args'));
   }
@@ -655,16 +658,16 @@ function bash(script, opts) {
   }
   return withSlot('bash', async () => {
     try {
-      fs.mkdirSync(config.scriptDir, { recursive: true });
-      fs.writeFileSync(file, script.replace(/\r\n?/g, '\n'), { flag: 'wx' });
-    } catch (e) {
-      stats.spawnError++;
-      throw tagError(e, 'bash_script_io_error');
-    }
-    try {
+      try {
+        fs.mkdirSync(config.scriptDir, { recursive: true });
+        fs.writeFileSync(file, script.replace(/\r\n?/g, '\n'), { flag: 'wx' });
+      } catch (e) {
+        stats.spawnError++;
+        throw tagError(e, 'bash_script_io_error');
+      }
       return await collect(prepared, timeoutMs);
     } finally {
-      // 先删脚本，再由 withSlot 归还槽位
+      // 先删脚本（含只写了一半的），再由 withSlot 归还槽位
       try {
         fs.unlinkSync(file);
       } catch {}

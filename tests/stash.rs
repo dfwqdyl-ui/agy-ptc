@@ -492,6 +492,29 @@ fn startup_removes_only_abandoned_sessions() {
     }
 }
 
+/// `.owner.lock` 是符号链接：只看链接本身，目标被别的进程占用也不算有所有者；过期后只删链接，不碰目标。
+#[test]
+fn startup_does_not_follow_an_owner_lock_symlink() {
+    for h in Handshake::ALL {
+        let root = common::temp_root("stash-lock-link");
+        let (temp, outside) = (root.join("temp"), root.join("outside.txt"));
+        let session = temp.join("stash").join("1-crashed");
+        std::fs::create_dir_all(&session).unwrap();
+        std::fs::write(&outside, "keep").unwrap();
+        if let Err(e) = std::os::windows::fs::symlink_file(&outside, session.join(".owner.lock")) {
+            eprintln!("SKIPPED: owner lock symlink (cannot create symlink: {e})");
+            return;
+        }
+        set_age(&session, Duration::from_secs(48 * 3600));
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&outside).unwrap();
+        let mut c = connect_in(h, &temp, &[]);
+        assert!(!c.list().is_null());
+        assert!(!session.exists(), "{h:?}: 过期会话没有清理");
+        drop(held);
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep", "{h:?}: 清理碰了链接目标");
+    }
+}
+
 /// `stash` 自身是 junction 时整个跳过。
 #[test]
 fn startup_does_not_follow_a_junction_root() {
