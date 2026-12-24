@@ -4,7 +4,9 @@ const { readPayload } = require('./payload.cjs');
 const { installConsole } = require('./console.cjs');
 const { warmupDynamicImport, runProgram, isCompileSyntaxError } = require('./program.cjs');
 const result = require('./result.cjs');
+const { getErrorCode } = require('./errors.cjs');
 const helper = require('./helper.cjs');
+const stash = require('./stash.cjs');
 const { installGlobals } = require('./globals.cjs');
 const { runArgv } = require('./argv.cjs');
 
@@ -30,9 +32,9 @@ function bootstrap() {
     });
 
     // 未捕获异常和未处理拒绝都转成带行号的错误结果（元数据只写一次，先到先得）
-    process.on('uncaughtException', (err) => result.fail(err, helper.getErrorCode(err) ?? 'unattributed_uncaught'));
+    process.on('uncaughtException', (err) => result.fail(err, getErrorCode(err) ?? 'unattributed_uncaught'));
     process.on('unhandledRejection', (reason) =>
-      result.fail(reason, helper.getErrorCode(reason) ?? 'unattributed_uncaught'),
+      result.fail(reason, getErrorCode(reason) ?? 'unattributed_uncaught'),
     );
   } catch (err) {
     result.fail(err, 'runtime_internal_error');
@@ -52,7 +54,14 @@ function runCode(code) {
   try {
     result.setStatsProvider(helper.getStats);
     result.setCommitHook(helper.closeQueue);
-    installGlobals(helper);
+    stash.configure({
+      dir: payload.stashDir ?? null,
+      keyCap: payload.stashKeyCap,
+      dirCap: payload.stashDirCap,
+      maxKeys: payload.stashMaxKeys,
+    });
+    result.setStashProvider(stash.getStats);
+    installGlobals(helper, stash);
 
     // 包装 process.exit：先置"显式退出"标志再真正退出；exit 事件里按标志写元数据（正常完成 + 退出码）。
     // 运行时自己的退出走 result.cjs 里保存的原始 process.exit，不置标志。
@@ -99,7 +108,7 @@ function runCode(code) {
         (err) =>
           result.fail(
             err,
-            isCompileSyntaxError(err) ? 'js_syntax_error' : (helper.getErrorCode(err) ?? 'user_runtime_error'),
+            isCompileSyntaxError(err) ? 'js_syntax_error' : (getErrorCode(err) ?? 'user_runtime_error'),
           ),
       ),
     (err) => result.fail(err, 'runtime_internal_error'),

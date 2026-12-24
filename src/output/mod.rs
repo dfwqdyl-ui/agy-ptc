@@ -117,6 +117,11 @@ pub enum FaultKind {
     CmdNewlineInArgs,
     PwshScriptTooLong,
     HelperInvalidArgs,
+    StashInvalidKey,
+    StashNotSerializable,
+    StashQuotaExceeded,
+    StashIoError,
+    StashCorrupt,
     ProgramUnfinished,
     UserRuntimeError,
 
@@ -175,6 +180,12 @@ impl FaultKind {
             | FaultKind::CmdNewlineInArgs
             | FaultKind::PwshScriptTooLong
             | FaultKind::HelperInvalidArgs
+            // run_command 替代不了会话暂存：文案引导修正用法或重新生成中间结果
+            | FaultKind::StashInvalidKey
+            | FaultKind::StashNotSerializable
+            | FaultKind::StashQuotaExceeded
+            | FaultKind::StashIoError
+            | FaultKind::StashCorrupt
             | FaultKind::ProgramUnfinished
             | FaultKind::UnattributedUncaught
             | FaultKind::RuntimeErrorUnclassified
@@ -476,5 +487,15 @@ mod tests {
             "use run_command directly\nstderr details"
         );
         assert!(super::FaultKind::ServerCwdFailed.suggests_native_fallback());
+    }
+
+    #[test]
+    fn stash_faults_never_suggest_native_fallback() {
+        use super::FaultKind as K;
+        for kind in
+            [K::StashInvalidKey, K::StashNotSerializable, K::StashQuotaExceeded, K::StashIoError, K::StashCorrupt]
+        {
+            assert!(!kind.suggests_native_fallback(), "{kind:?}");
+        }
     }
 }

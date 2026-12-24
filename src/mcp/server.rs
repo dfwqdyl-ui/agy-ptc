@@ -1,6 +1,7 @@
 //! ServerHandler：握手信息、tools/list、tools/call 分发。
 
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Instant;
 
 use rmcp::{
@@ -21,8 +22,8 @@ pub struct Ptc {
 }
 
 impl Ptc {
-    pub fn new(stats: stats::StatsWriter) -> Self {
-        Ptc { supervisor: supervisor::Supervisor::new(), stats }
+    pub fn new(stats: stats::StatsWriter, stash: Arc<supervisor::SessionStashOwner>) -> Self {
+        Ptc { supervisor: supervisor::Supervisor::with_stash(stash), stats }
     }
 }
 
@@ -354,6 +355,7 @@ fn map_fault_kind(kind: output::FaultKind) -> (stats::Blame, &'static str, Optio
         K::PumpWaitFailed => (B::PluginDefect, "pump_wait_failed", Some(C::Suspect)),
         K::CmdSpawnFailed => (B::PluginDefect, "cmd_spawn_failed", Some(C::Suspect)),
         K::UnattributedUncaught => (B::PluginDefect, "unattributed_uncaught", Some(C::Suspect)),
+        K::StashCorrupt => (B::PluginDefect, "stash_corrupt", Some(C::Suspect)),
 
         // env_setup
         K::NodeNotFound => (B::EnvSetup, "node_not_found", None),
@@ -368,6 +370,7 @@ fn map_fault_kind(kind: output::FaultKind) -> (stats::Blame, &'static str, Optio
         K::BashSystemDir => (B::EnvSetup, "bash_system_dir", None),
         K::BashScriptIoError => (B::EnvSetup, "bash_script_io_error", None),
         K::BashSpawnFailed => (B::EnvSetup, "bash_spawn_failed", None),
+        K::StashIoError => (B::EnvSetup, "stash_io_error", None),
 
         // caller_misuse
         K::CwdNotFound => (B::CallerMisuse, "cwd_not_found", None),
@@ -378,6 +381,9 @@ fn map_fault_kind(kind: output::FaultKind) -> (stats::Blame, &'static str, Optio
         K::CmdNewlineInArgs => (B::CallerMisuse, "cmd_newline_in_args", None),
         K::PwshScriptTooLong => (B::CallerMisuse, "pwsh_script_too_long", None),
         K::HelperInvalidArgs => (B::CallerMisuse, "helper_invalid_args", None),
+        K::StashInvalidKey => (B::CallerMisuse, "stash_invalid_key", None),
+        K::StashNotSerializable => (B::CallerMisuse, "stash_not_serializable", None),
+        K::StashQuotaExceeded => (B::CallerMisuse, "stash_quota_exceeded", None),
         K::ProgramUnfinished => (B::CallerMisuse, "program_unfinished", None),
 
         // caller_code_error
@@ -410,7 +416,7 @@ mod tests {
             (K::ReturnFileMissing, B::PluginDefect, "return_file_missing", Some(C::Confirmed)),
             (K::PumpThreadPanic, B::PluginDefect, "pump_thread_panic", Some(C::Confirmed)),
             (K::RuntimeInternalError, B::PluginDefect, "runtime_internal_error", Some(C::Confirmed)),
-            // plugin_defect suspect (20)
+            // plugin_defect suspect (21)
             (K::MetaMissing, B::PluginDefect, "meta_missing", Some(C::Suspect)),
             (K::MetaReadFailed, B::PluginDefect, "meta_read_failed", Some(C::Suspect)),
             (K::ReturnWriteFailed, B::PluginDefect, "return_write_failed", Some(C::Suspect)),
@@ -431,7 +437,8 @@ mod tests {
             (K::PumpWaitFailed, B::PluginDefect, "pump_wait_failed", Some(C::Suspect)),
             (K::CmdSpawnFailed, B::PluginDefect, "cmd_spawn_failed", Some(C::Suspect)),
             (K::UnattributedUncaught, B::PluginDefect, "unattributed_uncaught", Some(C::Suspect)),
-            // env_setup (12)
+            (K::StashCorrupt, B::PluginDefect, "stash_corrupt", Some(C::Suspect)),
+            // env_setup (13)
             (K::NodeNotFound, B::EnvSetup, "node_not_found", None),
             (K::NodeVersionTooOld, B::EnvSetup, "node_version_too_old", None),
             (K::NodeVersionUnparseable, B::EnvSetup, "node_version_unparseable", None),
@@ -444,7 +451,8 @@ mod tests {
             (K::BashSystemDir, B::EnvSetup, "bash_system_dir", None),
             (K::BashScriptIoError, B::EnvSetup, "bash_script_io_error", None),
             (K::BashSpawnFailed, B::EnvSetup, "bash_spawn_failed", None),
-            // caller_misuse (9)
+            (K::StashIoError, B::EnvSetup, "stash_io_error", None),
+            // caller_misuse (12)
             (K::CwdNotFound, B::CallerMisuse, "cwd_not_found", None),
             (K::JsSyntaxError, B::CallerMisuse, "js_syntax_error", None),
             (K::CmdNotFoundEnoent, B::CallerMisuse, "cmd_not_found_enoent", None),
@@ -453,6 +461,9 @@ mod tests {
             (K::CmdNewlineInArgs, B::CallerMisuse, "cmd_newline_in_args", None),
             (K::PwshScriptTooLong, B::CallerMisuse, "pwsh_script_too_long", None),
             (K::HelperInvalidArgs, B::CallerMisuse, "helper_invalid_args", None),
+            (K::StashInvalidKey, B::CallerMisuse, "stash_invalid_key", None),
+            (K::StashNotSerializable, B::CallerMisuse, "stash_not_serializable", None),
+            (K::StashQuotaExceeded, B::CallerMisuse, "stash_quota_exceeded", None),
             (K::ProgramUnfinished, B::CallerMisuse, "program_unfinished", None),
             // caller_code_error (1)
             (K::UserRuntimeError, B::CallerCodeError, "user_runtime_error", None),
@@ -460,7 +471,7 @@ mod tests {
             (K::Timeout, B::WorkloadLimit, "timeout", None),
             (K::QueueTimeout, B::WorkloadLimit, "queue_timeout", None),
         ];
-        assert_eq!(all.len(), 52);
+        assert_eq!(all.len(), 57);
         let mut codes = HashSet::new();
         for (kind, exp_blame, exp_code, exp_conf) in all {
             let (blame, code, conf) = map_fault_kind(kind);

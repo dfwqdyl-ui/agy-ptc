@@ -9,6 +9,8 @@
 //               helper 把它还给自己启动的命令
 //   scriptDir   （仅 'code'）bash() 临时脚本目录：<agy-ptc 临时根>\bash-scripts（启动清理删除其中所有过期的直接文件）
 //   helperConcurrency （仅 'code'）run()/pwsh()/bash() 的并发上限；缺失或不是正整数时按 8
+//   stashDir    （仅 'code'）store()/load() 的暂存目录（不一定已存在）；null 表示本次不可用
+//   stashKeyCap、stashDirCap、stashMaxKeys （仅 'code'）暂存的单键字节、合计字节和键数上限
 'use strict';
 const fs = require('node:fs');
 

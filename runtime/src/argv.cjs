@@ -5,6 +5,7 @@
 // - 启动失败（找不到可执行文件、无权限、参数被拒）：元数据记为错误（result.fail，不带行号），
 //   而不是退出码，以免被监管进程误判为 Node 崩溃。
 'use strict';
+const { getErrorCode } = require('./errors.cjs');
 
 function runArgv(argv, helper, result) {
   const [file, ...args] = argv;
@@ -14,7 +15,7 @@ function runArgv(argv, helper, result) {
     prepared = helper.prepareCommand(file, args, {}, 'run');
     child = helper.launchPrepared(prepared, ['ignore', 1, 1]);
   } catch (e) {
-    result.fail(e, helper.getErrorCode(e) ?? 'cmd_spawn_failed');
+    result.fail(e, getErrorCode(e) ?? 'cmd_spawn_failed');
     return;
   }
   // 启动失败时可能先后收到 error 和 close：先到的事件决定结果

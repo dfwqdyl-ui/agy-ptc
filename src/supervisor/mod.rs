@@ -6,6 +6,7 @@
 //! - `payload`：任务负载与结果文件
 //! - `pump`：管道 I/O（写负载、读管道、超时收尾时打断阻塞读）
 //! - `finish`：按元数据判定结束方式（干净放行或终止 Job）
+//! - `stash`：`store()`/`load()` 暂存目录的会话归属与 cwd 身份
 //!
 //! 结构约定：Job 守卫由 `Supervisor::execute` 的 future 持有，阻塞线程里只做管道 I/O 和等待退出。
 //! future 被丢弃（取消、宿主关闭连接）时 Job 守卫析构 → 终止整个 Job → 管道写端全部关闭 → 阻塞线程随之返回。
@@ -16,9 +17,11 @@ pub(crate) mod node;
 mod payload;
 mod process;
 mod pump;
+mod stash;
 
 use std::ffi::OsStr;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -30,6 +33,7 @@ use node::LocateError;
 use payload::RunDir;
 use process::{SpawnStep, Spawned};
 use pump::{PumpIo, pump, wind_down};
+pub use stash::{OWNER_LOCK, SessionStashOwner};
 
 /// 一次执行的请求：只装监管层要用的东西（执行什么、超时、工作目录、环境）。
 /// 新增影响执行的参数时在这里加字段；只影响渲染的参数（如返回文本的预算）留在 MCP 层，不进这里。
@@ -58,6 +62,8 @@ pub struct Supervisor {
     seq: AtomicU64,
     /// 并发槽位：同时运行的程序数上限（spec 1.2"计时"），超出的请求在这里排队。
     slots: tokio::sync::Semaphore,
+    /// 暂存会话；只有 MCP 服务有，`doctor` 没有。
+    stash: Option<Arc<SessionStashOwner>>,
 }
 
 /// 已在 Job 里启动的一次执行。
@@ -67,11 +73,21 @@ struct Started {
     runtime: PathBuf,
     child: Spawned,
     node_options: Option<String>,
+    stash_dir: Option<PathBuf>,
 }
 
 impl Supervisor {
     pub fn new() -> Self {
-        Supervisor { seq: AtomicU64::new(0), slots: tokio::sync::Semaphore::new(config::max_concurrency()) }
+        Supervisor {
+            seq: AtomicU64::new(0),
+            slots: tokio::sync::Semaphore::new(config::max_concurrency()),
+            stash: None,
+        }
+    }
+
+    /// 带暂存会话：`run_code` 里可以用 `store()`/`load()`。
+    pub fn with_stash(stash: Arc<SessionStashOwner>) -> Self {
+        Supervisor { stash: Some(stash), ..Self::new() }
     }
 
     /// 取消由调用方丢弃本 future 完成：排队中的请求随之出队；已在运行的，Job 守卫析构终止整个 Job。
@@ -113,11 +129,12 @@ impl Supervisor {
             return probe_timed_out();
         }
         let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
-        let Started { job, run, runtime, child, node_options } = match start(seq, &req, &node) {
-            Ok(s) => s,
-            Err(e) => return finish_timing(Execution::failed_with(e.message, e.fault)),
-        };
-        let payload = payload::payload(&req.task, &run, node_options.as_deref());
+        let Started { job, run, runtime, child, node_options, stash_dir } =
+            match start(seq, &req, &node, self.stash.as_deref()) {
+                Ok(s) => s,
+                Err(e) => return finish_timing(Execution::failed_with(e.message, e.fault)),
+            };
+        let payload = payload::payload(&req.task, &run, node_options.as_deref(), stash_dir.as_deref());
         let io = PumpIo::new(child);
         let pipes = io.read_pipes();
         let stop = io.stop.clone();
@@ -151,9 +168,19 @@ impl Supervisor {
 }
 
 /// 定位运行时，建结果目录和 Job，在 Job 里启动 Node（`node` 已通过版本检查）。
-fn start(seq: u64, req: &Request, node: &std::path::Path) -> Result<Started, LocateError> {
+fn start(
+    seq: u64,
+    req: &Request,
+    node: &std::path::Path,
+    stash: Option<&SessionStashOwner>,
+) -> Result<Started, LocateError> {
     let runtime = node::locate_runtime()?;
     let cwd = node::working_dir(req.cwd.as_deref())?;
+    // `run` 工具用不到暂存，不为它建会话目录
+    let stash_dir = match (&req.task, stash) {
+        (Task::Code(_), Some(owner)) => owner.dir_for(&cwd),
+        _ => None,
+    };
     let env = process::node_env(&req.env);
     let run = RunDir::create().map_err(|e| LocateError {
         message: format!("cannot create result directory: {e}"),
@@ -178,5 +205,5 @@ fn start(seq: u64, req: &Request, node: &std::path::Path) -> Result<Started, Loc
             fault: Fault::new(kind, FaultStage::Spawn).with_os_error(e.os_error()),
         }
     })?;
-    Ok(Started { job, run, runtime, child, node_options: env.node_options })
+    Ok(Started { job, run, runtime, child, node_options: env.node_options, stash_dir })
 }

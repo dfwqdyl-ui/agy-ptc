@@ -12,9 +12,7 @@
 //   （prepareCommand），拿到槽位后才启动（launchPrepared）；结果提交后不再启动任何命令（closeQueue）。
 'use strict';
 const crossSpawn = require('cross-spawn');
-
-// 模块闭包私有 WeakMap：仅按 Error 对象身份登记精确 errorCode，用户代码无法通过反射读取或伪造
-const errorCodes = new WeakMap();
+const { tagError } = require('./errors.cjs');
 
 // 仅在 run_code 模式下通过 getStats() 暴露给 result.cjs 写入 meta.json
 const stats = {
@@ -32,15 +30,6 @@ const stats = {
 
 function getStats() {
   return { ...stats };
-}
-
-function tagError(err, code) {
-  if (err && typeof err === 'object') errorCodes.set(err, code);
-  return err;
-}
-
-function getErrorCode(err) {
-  return err && typeof err === 'object' ? (errorCodes.get(err) ?? null) : null;
 }
 
 function isExistingDir(dir) {
@@ -691,7 +680,6 @@ module.exports = {
   prepareCommand,
   launchPrepared,
   closeQueue,
-  getErrorCode,
   classifySpawnError,
   getStats,
 };

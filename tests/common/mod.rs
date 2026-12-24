@@ -948,3 +948,188 @@ pub fn assert_frozen_top_level(v: &Value) {
     assert_eq!(keys, FROZEN_TOP_KEYS, "frozen top-level keys drifted: {v}");
     assert_eq!(v["schema_version"], 1);
 }
+
+// ---- 暂存（store/load）用例共用（tests/stash.rs、stash_lock.rs） ----
+
+/// 一个用例的工作目录、服务端临时根、统计目录和服务端。
+pub struct StashCase {
+    pub client: Client,
+    /// 默认 cwd，也放闸门文件。
+    pub dir: PathBuf,
+    pub temp: PathBuf,
+    stats: PathBuf,
+    _root: TempRoot,
+}
+
+impl StashCase {
+    pub fn new(h: Handshake, tag: &str, extra: &[(&str, &str)]) -> StashCase {
+        let root = temp_root(tag);
+        let (dir, temp, stats) = (root.join("work"), root.join("temp"), root.join("stats"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&temp).unwrap();
+        let client = Self::connect(h, &temp, &stats, extra);
+        StashCase { client, dir, temp, stats, _root: root }
+    }
+
+    fn connect(h: Handshake, temp: &Path, stats: &Path, extra: &[(&str, &str)]) -> Client {
+        let stats = stats.to_string_lossy();
+        let mut envs = vec![("AGY_PTC_TEST_STATS_DIR", &*stats)];
+        envs.extend_from_slice(extra);
+        connect_in(h, temp, &envs)
+    }
+
+    /// 程序前导：`mark(n)`/`until(n)` 经工作目录里的文件与测试同步（都阻塞 Node 主线程）；
+    /// `hook(方法, fn)` 包装 `fs` 的同步方法，`fn` 的第一个参数是原方法。
+    fn program(&self, body: &str) -> String {
+        format!(
+            r#"const fs = require("node:fs"), path = require("node:path"), DIR = {dir}, TEMP = {temp};
+            const real = {{ ...fs }};
+            const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+            const mark = (n) => real.writeFileSync(path.join(DIR, n), "");
+            const until = (n) => {{
+              for (const end = Date.now() + 30000; !real.existsSync(path.join(DIR, n)); pause(5))
+                if (Date.now() > end) throw new Error("gate timeout: " + n);
+            }};
+            const hook = (name, fn) => {{ const orig = fs[name]; fs[name] = (...a) => fn(orig, ...a); }};
+            {body}"#,
+            dir = path_js(&self.dir),
+            temp = path_js(&self.temp),
+        )
+    }
+
+    pub fn args(&self, body: &str) -> Value {
+        json!({ "code": self.program(body), "cwd": self.dir.to_string_lossy() })
+    }
+
+    pub fn start(&mut self, body: &str) -> i64 {
+        let (id, args) = (self.client.alloc_id(), self.args(body));
+        self.client.send_call(id, "run_code", args);
+        id
+    }
+
+    pub fn finish(&mut self, id: i64) -> (String, bool) {
+        text_of(&self.client.wait(id, Duration::from_secs(60)).expect("run_code response"))
+    }
+
+    pub fn run(&mut self, body: &str) -> (String, bool) {
+        let id = self.start(body);
+        self.finish(id)
+    }
+
+    /// 执行并要求不报错。
+    pub fn ok(&mut self, body: &str) {
+        let (text, is_error) = self.run(body);
+        assert!(!is_error, "{text}");
+    }
+
+    pub fn json(&mut self, body: &str) -> Value {
+        let args = self.args(body);
+        run_json(&mut self.client, args)
+    }
+
+    pub fn go(&self, name: &str) {
+        std::fs::write(self.dir.join(name), "").unwrap();
+    }
+
+    pub fn marked(&self, name: &str) -> bool {
+        self.dir.join(name).exists()
+    }
+
+    pub fn wait_mark(&self, name: &str) {
+        assert!(wait_until(Duration::from_secs(20), || self.marked(name)), "程序没有走到 {name}");
+    }
+
+    /// 会话目录（`<临时根>\stash\*`）。
+    pub fn sessions(&self) -> Vec<PathBuf> {
+        subdirs(&self.temp.join("stash"))
+    }
+
+    /// 唯一会话下唯一的 `<cwd 哈希>` 目录。
+    pub fn stash_dir(&self) -> PathBuf {
+        let sessions = self.sessions();
+        assert_eq!(sessions.len(), 1, "{sessions:?}");
+        let dirs = subdirs(&sessions[0]);
+        assert_eq!(dirs.len(), 1, "{dirs:?}");
+        dirs[0].clone()
+    }
+
+    /// 拆出服务端去做退出测试；返回的临时根目录在持有期间不会被删。
+    pub fn into_client(self) -> (Client, TempDirOf) {
+        (self.client, TempDirOf { temp: self.temp, _root: self._root })
+    }
+
+    /// 等统计里出现 `n` 条记录后返回全部记录（服务端异步写盘）。
+    pub fn records(&self, n: usize) -> Vec<Value> {
+        let read = || -> Vec<Value> {
+            let files = std::fs::read_dir(&self.stats).into_iter().flatten().flatten();
+            let text: String = files
+                .filter(|e| e.path().extension().is_some_and(|x| x == "jsonl"))
+                .map(|e| std::fs::read_to_string(e.path()).unwrap())
+                .collect();
+            text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
+        };
+        assert!(wait_until(Duration::from_secs(10), || read().len() >= n), "统计记录不足 {n} 条");
+        read()
+    }
+}
+
+/// `StashCase` 拆开后剩下的临时根（解引用为服务端的临时根路径）。
+pub struct TempDirOf {
+    temp: PathBuf,
+    _root: TempRoot,
+}
+
+impl std::ops::Deref for TempDirOf {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.temp
+    }
+}
+
+pub fn subdirs(dir: &Path) -> Vec<PathBuf> {
+    let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    entries.map(|e| e.path()).filter(|p| p.is_dir()).collect()
+}
+
+/// 目录里的文件名（排序）。
+pub fn names_in(dir: &Path) -> Vec<String> {
+    let entries = std::fs::read_dir(dir).unwrap();
+    let mut names: Vec<String> = entries.map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    names.sort();
+    names
+}
+
+/// 把文件或目录的修改时间设为 `age` 之前。
+pub fn set_age(path: &Path, age: Duration) {
+    use std::os::windows::fs::OpenOptionsExt;
+    // FILE_WRITE_ATTRIBUTES；打开目录要 FILE_FLAG_BACKUP_SEMANTICS
+    let f = std::fs::OpenOptions::new().access_mode(0x100).custom_flags(0x0200_0000).open(path).unwrap();
+    f.set_modified(std::time::SystemTime::now() - age).unwrap();
+}
+
+impl Client {
+    /// 断开服务端 stdout 的读端，stdin 保持打开。之后收不到任何响应。
+    pub fn break_stdout(&mut self) {
+        // 读线程转发失败就退出并关闭管道：发一个请求让它读到一行响应
+        self.rx = channel().1;
+        self.list_no_wait();
+    }
+
+    fn list_no_wait(&mut self) {
+        let id = self.alloc_id();
+        let p = self.params(json!({}));
+        self.send(json!({ "jsonrpc": "2.0", "id": id, "method": "tools/list", "params": p }));
+    }
+
+    /// 原样写一段文本；服务端已退出时忽略写失败。
+    pub fn send_lossy(&mut self, line: &str) {
+        let stdin = self.stdin.as_mut().expect("stdin already closed");
+        let _ = stdin.write_all(line.as_bytes()).and_then(|()| stdin.flush());
+    }
+
+    /// 等服务端自行退出（不关 stdin、不强杀）。
+    pub fn wait_exit(&mut self, timeout: Duration) -> bool {
+        self.exited = self.exited || wait_until(timeout, || matches!(self.child.try_wait(), Ok(Some(_))));
+        self.exited
+    }
+}

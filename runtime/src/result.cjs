@@ -11,6 +11,7 @@
 //   unclean         写元数据之前发生过单条命令超时（helper 调 markUnclean 在内存里置位）时为 true；其余情况不写
 //   errorCode       status 为 'error' 时的受控错误归因码；其余情况不写
 //   stats           仅 run_code 模式写出的子命令统计对象；argv 模式不写
+//   stash           store()/load() 成功次数 { writes, reads, hits, deletes }；全为 0 时不写
 'use strict';
 const fs = require('node:fs');
 const { errorLine } = require('./program.cjs');
@@ -29,6 +30,7 @@ let paths = null;
 let metaWritten = false;
 let unclean = false;
 let statsProvider = null;
+let stashProvider = null;
 let commitHook = null;
 
 function init(payload) {
@@ -38,6 +40,11 @@ function init(payload) {
 /** 仅 run_code 模式注入子命令统计提供者，写 meta.json 时附带 stats。 */
 function setStatsProvider(fn) {
   statsProvider = fn;
+}
+
+/** 仅 run_code 模式注入暂存计数提供者，写 meta.json 时附带 stash（返回 undefined 时不写）。 */
+function setStashProvider(fn) {
+  stashProvider = fn;
 }
 
 /** 仅 run_code 模式：结果提交（元数据只写一次的那一刻）时调用，让 helper 停止启动新命令。 */
@@ -55,11 +62,13 @@ function writeMeta(meta) {
   metaWritten = true;
   if (commitHook) commitHook();
   const stats = statsProvider ? statsProvider() : undefined;
+  const stash = stashProvider ? stashProvider() : undefined;
   const all = {
     runtimeVersion: RUNTIME_VERSION,
     ...meta,
     ...(unclean && { unclean: true }),
     ...(stats !== undefined && { stats }),
+    ...(stash !== undefined && { stash }),
   };
   fs.writeFileSync(paths.meta, JSON.stringify(all));
   return true;
@@ -154,4 +163,4 @@ function unfinished() {
   exitAfterFlush(1);
 }
 
-module.exports = { init, setStatsProvider, setCommitHook, complete, fail, exited, unfinished, markUnclean };
+module.exports = { init, setStatsProvider, setStashProvider, setCommitHook, complete, fail, exited, unfinished, markUnclean };

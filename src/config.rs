@@ -71,7 +71,7 @@ pub fn node_override() -> Option<PathBuf> {
     var(NODE).map(PathBuf::from)
 }
 
-/// agy-ptc 的临时根目录。下面三个子目录（`spill`、`bash-scripts`、`runs`）都在这里定义，启动清理按同一阈值清它们。
+/// agy-ptc 的临时根目录。下面几个子目录（`spill`、`bash-scripts`、`runs`、`stash`）都在这里定义，启动清理按同一阈值清它们。
 pub fn temp_root() -> PathBuf {
     var(TEST_TEMP_DIR).map(PathBuf::from).unwrap_or_else(|| std::env::temp_dir().join("agy-ptc"))
 }
@@ -89,6 +89,13 @@ pub fn script_dir() -> PathBuf {
 /// 每次执行的结果目录的父目录：`<临时根>\runs`（启动清理也清它下面过期的子目录）。
 pub fn runs_dir() -> PathBuf {
     temp_root().join("runs")
+}
+
+/// `store()`/`load()` 的暂存根目录：`<临时根>\stash`，下面每个 MCP 会话一个子目录。
+/// 先变成绝对路径并统一成 `\`、消掉 `.`/`..`：路径还要接上会话、cwd 哈希和文件名，超过 260 字符时 `std::fs` 只认这种写法。
+pub fn stash_dir() -> PathBuf {
+    let root = temp_root();
+    std::path::absolute(&root).unwrap_or(root).join("stash")
 }
 
 pub fn test_job_name_prefix() -> Option<String> {
@@ -160,6 +167,31 @@ pub fn return_cap() -> u64 {
 /// 启动清理删除早于这个时长的文件。
 pub fn cleanup_age() -> std::time::Duration {
     std::time::Duration::from_secs(lowered(TEST_CLEANUP_AGE_SECS, CLEANUP_AGE_SECS))
+}
+
+/// `store()` 单个键的上限（JSON 的 UTF-8 字节数）。
+pub const STASH_KEY_CAP: u64 = HARD_CAP;
+/// 同一会话、同一 cwd 下全部键的合计上限（字节）。
+pub const STASH_DIR_CAP: u64 = 128 * 1024 * 1024;
+/// 同一会话、同一 cwd 下的键数上限。
+pub const STASH_MAX_KEYS: u64 = 64;
+/// 测试专用：把 `store()` 单键上限 32 MiB 调小（只能调小）。
+pub const TEST_STASH_KEY_CAP_BYTES: &str = "AGY_PTC_TEST_STASH_KEY_CAP_BYTES";
+/// 测试专用：把 `store()` 合计上限 128 MiB 调小（只能调小）。
+pub const TEST_STASH_DIR_CAP_BYTES: &str = "AGY_PTC_TEST_STASH_DIR_CAP_BYTES";
+/// 测试专用：把 `store()` 键数上限 64 调小（只能调小）。
+pub const TEST_STASH_MAX_KEYS: &str = "AGY_PTC_TEST_STASH_MAX_KEYS";
+
+pub fn stash_key_cap() -> u64 {
+    lowered(TEST_STASH_KEY_CAP_BYTES, STASH_KEY_CAP)
+}
+
+pub fn stash_dir_cap() -> u64 {
+    lowered(TEST_STASH_DIR_CAP_BYTES, STASH_DIR_CAP)
+}
+
+pub fn stash_max_keys() -> u64 {
+    lowered(TEST_STASH_MAX_KEYS, STASH_MAX_KEYS)
 }
 
 /// 正式：是否启用调用统计写盘与清理。设为 `0`/`false`/`off`（不区分大小写）时关闭；默认开启。

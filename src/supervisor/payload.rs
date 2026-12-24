@@ -18,7 +18,7 @@ const META_MAX_BYTES: u64 = 1024 * 1024;
 /// `RunDir::create` 排他创建撞名时的最大重试次数。
 const RUN_DIR_CREATE_RETRIES: usize = 16;
 
-fn random_hex_suffix(pid: u32, seq: u64, attempt: usize) -> String {
+pub(super) fn random_hex_suffix(pid: u32, seq: u64, attempt: usize) -> String {
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
     let mut hasher = RandomState::new().build_hasher();
     hasher.write_u32(pid);
@@ -69,8 +69,9 @@ impl Drop for RunDir {
 }
 
 /// 按任务生成负载。`run` 工具的 argv 由引导脚本以与 `run()` 相同的逻辑直启，输出直通 Node 的 stdout；
-/// `scriptDir` 与 `helperConcurrency` 只在 code 任务里出现。
-pub fn payload(task: &Task, run: &RunDir, node_options: Option<&str>) -> Vec<u8> {
+/// `scriptDir`、`helperConcurrency` 与 `stash*` 只在 code 任务里出现。
+/// `stash_dir` 为 None（没有会话或初始化失败）时下发 null，脚本真正调用 `store()`/`load()` 才报错。
+pub fn payload(task: &Task, run: &RunDir, node_options: Option<&str>, stash_dir: Option<&Path>) -> Vec<u8> {
     let mut v = json!({
         "metaPath": path_str(&run.meta_path()),
         "returnPath": path_str(&run.return_path()),
@@ -82,6 +83,11 @@ pub fn payload(task: &Task, run: &RunDir, node_options: Option<&str>) -> Vec<u8>
             v["code"] = json!(code);
             v["scriptDir"] = json!(path_str(&config::script_dir()));
             v["helperConcurrency"] = json!(config::helper_concurrency());
+            // 路径不是合法 Unicode 时同样按不可用处理，不下发有损的路径
+            v["stashDir"] = json!(stash_dir.and_then(Path::to_str));
+            v["stashKeyCap"] = json!(config::stash_key_cap());
+            v["stashDirCap"] = json!(config::stash_dir_cap());
+            v["stashMaxKeys"] = json!(config::stash_max_keys());
         }
         Task::Argv(argv) => {
             v["kind"] = json!("argv");
@@ -216,7 +222,7 @@ mod tests {
         serde_json::from_slice(&bytes).unwrap()
     }
 
-    /// 锁住负载 JSON 的字段与取值：与 runtime/src/payload.cjs 的约定一致，`scriptDir`、`helperConcurrency` 只在 code 时出现。
+    /// 锁住负载 JSON 的字段与取值：与 runtime/src/payload.cjs 的约定一致，`scriptDir`、`helperConcurrency`、`stash*` 只在 code 时出现。
     #[test]
     fn payload_fields_match_runtime_contract() {
         // 不建真实目录；ManuallyDrop 让析构不去删这个路径
@@ -225,14 +231,18 @@ mod tests {
         let ret = path_str(&run.return_path());
         let script = path_str(&config::script_dir());
 
-        let code = parse(payload(&Task::Code("return 1".into()), &run, Some("--x")));
-        assert_eq!(
-            code,
-            json!({ "kind": "code", "code": "return 1", "metaPath": meta, "returnPath": ret,
-                    "nodeOptions": "--x", "scriptDir": script, "helperConcurrency": config::helper_concurrency() })
-        );
+        let stash = Path::new(r"C:\agy-ptc-payload-test\stash");
+        for (dir, sent) in [(Some(stash), json!(r"C:\agy-ptc-payload-test\stash")), (None, Value::Null)] {
+            let code = parse(payload(&Task::Code("return 1".into()), &run, Some("--x"), dir));
+            assert_eq!(
+                code,
+                json!({ "kind": "code", "code": "return 1", "metaPath": meta, "returnPath": ret,
+                        "nodeOptions": "--x", "scriptDir": script, "helperConcurrency": config::helper_concurrency(),
+                        "stashDir": sent, "stashKeyCap": 33_554_432, "stashDirCap": 134_217_728, "stashMaxKeys": 64 })
+            );
+        }
 
-        let argv = parse(payload(&Task::Argv(vec!["rg".into(), "-n".into()]), &run, None));
+        let argv = parse(payload(&Task::Argv(vec!["rg".into(), "-n".into()]), &run, None, Some(stash)));
         assert_eq!(
             argv,
             json!({ "kind": "argv", "argv": ["rg", "-n"], "metaPath": meta, "returnPath": ret, "nodeOptions": null })

@@ -1,4 +1,4 @@
-// agy-ptc-runtime version=0.1.0 source-hash=cb0ac66e52c13859
+// agy-ptc-runtime version=0.1.0 source-hash=4324afaec0d7c48f
 "use strict";
 var __getOwnPropNames = Object.getOwnPropertyNames;
 var __commonJS = (cb, mod) => function __require() {
@@ -185,12 +185,16 @@ var require_result = __commonJS({
     var metaWritten = false;
     var unclean = false;
     var statsProvider = null;
+    var stashProvider = null;
     var commitHook = null;
     function init(payload2) {
       paths = { meta: payload2.metaPath, ret: payload2.returnPath };
     }
     function setStatsProvider(fn) {
       statsProvider = fn;
+    }
+    function setStashProvider(fn) {
+      stashProvider = fn;
     }
     function setCommitHook(fn) {
       commitHook = fn;
@@ -203,11 +207,13 @@ var require_result = __commonJS({
       metaWritten = true;
       if (commitHook) commitHook();
       const stats = statsProvider ? statsProvider() : void 0;
+      const stash2 = stashProvider ? stashProvider() : void 0;
       const all = {
         runtimeVersion: RUNTIME_VERSION,
         ...meta,
         ...unclean && { unclean: true },
-        ...stats !== void 0 && { stats }
+        ...stats !== void 0 && { stats },
+        ...stash2 !== void 0 && { stash: stash2 }
       };
       fs.writeFileSync(paths.meta, JSON.stringify(all));
       return true;
@@ -282,7 +288,23 @@ var require_result = __commonJS({
       if (!writeMeta({ status: "unfinished", message, line: null })) return;
       exitAfterFlush(1);
     }
-    module2.exports = { init, setStatsProvider, setCommitHook, complete, fail, exited, unfinished, markUnclean };
+    module2.exports = { init, setStatsProvider, setStashProvider, setCommitHook, complete, fail, exited, unfinished, markUnclean };
+  }
+});
+
+// src/errors.cjs
+var require_errors = __commonJS({
+  "src/errors.cjs"(exports2, module2) {
+    "use strict";
+    var errorCodes = /* @__PURE__ */ new WeakMap();
+    function tagError(err, code) {
+      if (err && typeof err === "object") errorCodes.set(err, code);
+      return err;
+    }
+    function getErrorCode2(err) {
+      return err && typeof err === "object" ? errorCodes.get(err) ?? null : null;
+    }
+    module2.exports = { tagError, getErrorCode: getErrorCode2 };
   }
 });
 
@@ -845,7 +867,7 @@ var require_helper = __commonJS({
   "src/helper.cjs"(exports2, module2) {
     "use strict";
     var crossSpawn = require_cross_spawn();
-    var errorCodes = /* @__PURE__ */ new WeakMap();
+    var { tagError } = require_errors();
     var stats = {
       run: 0,
       pwsh: 0,
@@ -862,13 +884,6 @@ var require_helper = __commonJS({
     };
     function getStats() {
       return { ...stats };
-    }
-    function tagError(err, code) {
-      if (err && typeof err === "object") errorCodes.set(err, code);
-      return err;
-    }
-    function getErrorCode(err) {
-      return err && typeof err === "object" ? errorCodes.get(err) ?? null : null;
     }
     function isExistingDir(dir) {
       try {
@@ -1393,10 +1408,277 @@ var require_helper = __commonJS({
       prepareCommand,
       launchPrepared,
       closeQueue,
-      getErrorCode,
       classifySpawnError,
       getStats
     };
+  }
+});
+
+// src/stash.cjs
+var require_stash = __commonJS({
+  "src/stash.cjs"(exports2, module2) {
+    "use strict";
+    var fs = require("node:fs");
+    var path = require("node:path");
+    var { tagError, getErrorCode: getErrorCode2 } = require_errors();
+    var KEY_RE = /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}$/;
+    var LOCK_WAIT_MS = 5e3;
+    var LOCK_SETUP_MS = 500;
+    var LEFTOVER_AGE_MS = 3e5;
+    var RENAME_RETRIES = 5;
+    var LOCK_LOST = /* @__PURE__ */ new Set(["ENOENT", "EEXIST", "EPERM", "EACCES", "EBUSY"]);
+    var TRANSIENT = /* @__PURE__ */ new Set(["EACCES", "EPERM", "EBUSY"]);
+    var config = { dir: null, keyCap: 0, dirCap: 0, maxKeys: 0 };
+    var seq = 0;
+    var stats = { writes: 0, reads: 0, hits: 0, deletes: 0 };
+    function configure(c) {
+      config = c;
+    }
+    function getStats() {
+      return Object.values(stats).some((n) => n > 0) ? { ...stats } : void 0;
+    }
+    function sleep(ms) {
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+    }
+    function uniqueName(prefix) {
+      const rand = require("node:crypto").randomBytes(4).toString("hex");
+      return path.join(config.dir, `${prefix}-${process.pid}-${++seq}-${rand}`);
+    }
+    function checkCall(key, name) {
+      if (typeof key !== "string" || !KEY_RE.test(key)) {
+        throw tagError(
+          new TypeError(`${name}: key must be 1-64 characters from A-Z a-z 0-9 . _ - and must not start with "."`),
+          "stash_invalid_key"
+        );
+      }
+      if (config.dir === null) throw ioError(name);
+    }
+    function targetOf(key) {
+      return path.join(config.dir, `k-${Buffer.from(key, "utf8").toString("hex")}.json`);
+    }
+    function quotaError(name, what) {
+      return tagError(
+        new RangeError(`${name}: stash quota exceeded: ${what}; store less, or delete keys with store(key, undefined)`),
+        "stash_quota_exceeded"
+      );
+    }
+    function ioError(name) {
+      return tagError(
+        new Error(`${name}: the stash directory is not accessible; regenerate the intermediate result without it`),
+        "stash_io_error"
+      );
+    }
+    function guardIo(name, fn) {
+      try {
+        return fn();
+      } catch (e) {
+        throw getErrorCode2(e) ? e : ioError(name);
+      }
+    }
+    function dirExists() {
+      try {
+        fs.statSync(config.dir);
+        return true;
+      } catch (e) {
+        if (e.code === "ENOENT") return false;
+        throw e;
+      }
+    }
+    function withLock(fn) {
+      const fd = acquireLock();
+      try {
+        fs.writeSync(fd, String(process.pid));
+        return fn();
+      } finally {
+        try {
+          fs.closeSync(fd);
+        } catch {
+        }
+      }
+    }
+    function acquireLock() {
+      const lockDir = path.join(config.dir, ".dir.lock");
+      const owner = path.join(lockDir, "owner");
+      const deadline = performance.now() + LOCK_WAIT_MS;
+      for (; ; ) {
+        const fd = tryLock(lockDir, owner);
+        if (fd !== null) return fd;
+        const reclaimed = tryReclaim(lockDir, owner);
+        if (performance.now() >= deadline) throw new Error("stash lock timeout");
+        if (!reclaimed) sleep(2 + Math.random() * 18);
+      }
+    }
+    function tryLock(lockDir, owner) {
+      try {
+        fs.mkdirSync(lockDir);
+      } catch (e) {
+        if (e.code === "EEXIST") return null;
+        throw e;
+      }
+      try {
+        return fs.openSync(owner, "wx");
+      } catch (e) {
+        if (LOCK_LOST.has(e.code)) return null;
+        throw e;
+      }
+    }
+    function tryReclaim(lockDir, owner) {
+      const stale = uniqueName(".stale");
+      try {
+        if (!fs.existsSync(owner) && Date.now() - fs.statSync(lockDir).mtimeMs <= LOCK_SETUP_MS) return false;
+        fs.renameSync(lockDir, stale);
+      } catch (e) {
+        if (LOCK_LOST.has(e.code)) return false;
+        throw e;
+      }
+      removeQuietly(stale);
+      return true;
+    }
+    function removeQuietly(p) {
+      try {
+        fs.rmSync(p, { recursive: true, force: true });
+      } catch {
+      }
+    }
+    function sweepLeftovers(names) {
+      const cutoff = Date.now() - LEFTOVER_AGE_MS;
+      for (const n of names) {
+        if (!n.startsWith(".t-") && !n.startsWith(".stale-")) continue;
+        const p = path.join(config.dir, n);
+        try {
+          if (fs.statSync(p).mtimeMs < cutoff) removeQuietly(p);
+        } catch {
+        }
+      }
+    }
+    function serialize(value) {
+      let json;
+      try {
+        json = JSON.stringify(value);
+      } catch {
+      }
+      if (json === void 0) {
+        throw tagError(
+          new TypeError(
+            "store: value is not JSON-serializable (function, symbol, BigInt, circular reference or a throwing toJSON)"
+          ),
+          "stash_not_serializable"
+        );
+      }
+      const buf = json.length > config.keyCap ? null : Buffer.from(json, "utf8");
+      if (!buf || buf.length > config.keyCap) {
+        throw quotaError("store", `the value is over the per-key limit of ${config.keyCap} bytes of JSON`);
+      }
+      return buf;
+    }
+    function checkQuota(names, target, size) {
+      let total = size;
+      let keys = 1;
+      for (const n of names) {
+        if (!/^k-[0-9a-f]+\.json$/.test(n)) continue;
+        const p = path.join(config.dir, n);
+        if (p === target) continue;
+        keys++;
+        total += fs.statSync(p).size;
+      }
+      if (total > config.dirCap) throw quotaError("store", `all keys together would be over ${config.dirCap} bytes`);
+      if (keys > config.maxKeys && !names.includes(path.basename(target))) {
+        throw quotaError("store", `there would be more than ${config.maxKeys} keys`);
+      }
+    }
+    function replaceFile(target, buf) {
+      const tmp = uniqueName(".t");
+      try {
+        fs.writeFileSync(tmp, buf, { flag: "wx" });
+        for (let i = 1; ; i++) {
+          try {
+            fs.renameSync(tmp, target);
+            return;
+          } catch (e) {
+            if (i > RENAME_RETRIES || !TRANSIENT.has(e.code)) throw e;
+            sleep(10 * i);
+          }
+        }
+      } catch (e) {
+        removeQuietly(tmp);
+        throw e;
+      }
+    }
+    function store(key, value) {
+      checkCall(key, "store");
+      if (value === void 0) {
+        guardIo("store", () => {
+          if (dirExists()) withLock(() => removeKey(targetOf(key)));
+        });
+        stats.deletes++;
+        return;
+      }
+      const buf = serialize(value);
+      guardIo("store", () => {
+        fs.mkdirSync(config.dir, { recursive: true });
+        withLock(() => {
+          const names = fs.readdirSync(config.dir);
+          sweepLeftovers(names);
+          const target = targetOf(key);
+          checkQuota(names, target, buf.length);
+          replaceFile(target, buf);
+        });
+      });
+      stats.writes++;
+    }
+    function removeKey(target) {
+      try {
+        fs.unlinkSync(target);
+      } catch (e) {
+        if (e.code !== "ENOENT") throw e;
+      }
+      sweepLeftovers(fs.readdirSync(config.dir));
+    }
+    function load(key) {
+      checkCall(key, "load");
+      const buf = guardIo("load", () => dirExists() ? withLock(() => readKey(targetOf(key))) : null);
+      let value;
+      if (buf !== null) {
+        try {
+          value = JSON.parse(buf.toString("utf8"));
+        } catch {
+          throw tagError(
+            new Error("load: the stored value is corrupt; regenerate the intermediate result and store() it again"),
+            "stash_corrupt"
+          );
+        }
+        stats.hits++;
+      }
+      stats.reads++;
+      return value;
+    }
+    function readKey(target) {
+      let fd;
+      try {
+        fd = fs.openSync(target, "r");
+      } catch (e) {
+        if (e.code === "ENOENT") return null;
+        throw e;
+      }
+      try {
+        const st = fs.fstatSync(fd);
+        if (!st.isFile()) throw new Error("stash entry is not a file");
+        if (st.size > config.keyCap) {
+          throw quotaError("load", `the stored value is over the per-key limit of ${config.keyCap} bytes`);
+        }
+        const buf = Buffer.alloc(st.size);
+        let n = 0;
+        while (n < buf.length) {
+          const got = fs.readSync(fd, buf, n, buf.length - n, null);
+          if (got === 0) break;
+          n += got;
+        }
+        return buf.subarray(0, n);
+      } finally {
+        fs.closeSync(fd);
+      }
+    }
+    module2.exports = { configure, store, load, getStats };
   }
 });
 
@@ -1406,10 +1688,12 @@ var require_globals = __commonJS({
     "use strict";
     var path = require("node:path");
     var { createRequire } = require("node:module");
-    function installGlobals2(helper2) {
+    function installGlobals2(helper2, stash2) {
       globalThis.run = helper2.run;
       globalThis.pwsh = helper2.pwsh;
       globalThis.bash = helper2.bash;
+      globalThis.store = stash2.store;
+      globalThis.load = stash2.load;
       globalThis.require = createRequire(path.join(process.cwd(), "__agy_ptc_program__.js"));
     }
     module2.exports = { installGlobals: installGlobals2 };
@@ -1420,6 +1704,7 @@ var require_globals = __commonJS({
 var require_argv = __commonJS({
   "src/argv.cjs"(exports2, module2) {
     "use strict";
+    var { getErrorCode: getErrorCode2 } = require_errors();
     function runArgv2(argv, helper2, result2) {
       const [file, ...args] = argv;
       let prepared;
@@ -1428,7 +1713,7 @@ var require_argv = __commonJS({
         prepared = helper2.prepareCommand(file, args, {}, "run");
         child = helper2.launchPrepared(prepared, ["ignore", 1, 1]);
       } catch (e) {
-        result2.fail(e, helper2.getErrorCode(e) ?? "cmd_spawn_failed");
+        result2.fail(e, getErrorCode2(e) ?? "cmd_spawn_failed");
         return;
       }
       let settled = false;
@@ -1452,7 +1737,9 @@ var { readPayload } = require_payload();
 var { installConsole } = require_console();
 var { warmupDynamicImport, runProgram, isCompileSyntaxError } = require_program();
 var result = require_result();
+var { getErrorCode } = require_errors();
 var helper = require_helper();
+var stash = require_stash();
 var { installGlobals } = require_globals();
 var { runArgv } = require_argv();
 var payload = readPayload();
@@ -1471,10 +1758,10 @@ function bootstrap() {
       systemRoot: process.env.SystemRoot || "C:\\Windows",
       ...Number.isInteger(limit) && limit > 0 && { concurrency: limit }
     });
-    process.on("uncaughtException", (err) => result.fail(err, helper.getErrorCode(err) ?? "unattributed_uncaught"));
+    process.on("uncaughtException", (err) => result.fail(err, getErrorCode(err) ?? "unattributed_uncaught"));
     process.on(
       "unhandledRejection",
-      (reason) => result.fail(reason, helper.getErrorCode(reason) ?? "unattributed_uncaught")
+      (reason) => result.fail(reason, getErrorCode(reason) ?? "unattributed_uncaught")
     );
   } catch (err) {
     result.fail(err, "runtime_internal_error");
@@ -1492,7 +1779,14 @@ function runCode(code) {
   try {
     result.setStatsProvider(helper.getStats);
     result.setCommitHook(helper.closeQueue);
-    installGlobals(helper);
+    stash.configure({
+      dir: payload.stashDir ?? null,
+      keyCap: payload.stashKeyCap,
+      dirCap: payload.stashDirCap,
+      maxKeys: payload.stashMaxKeys
+    });
+    result.setStashProvider(stash.getStats);
+    installGlobals(helper, stash);
     let explicitExit = false;
     const originalExit = process.exit;
     process.exit = function exit(...args) {
@@ -1523,7 +1817,7 @@ function runCode(code) {
       (value) => setImmediate(() => result.complete(value)),
       (err) => result.fail(
         err,
-        isCompileSyntaxError(err) ? "js_syntax_error" : helper.getErrorCode(err) ?? "user_runtime_error"
+        isCompileSyntaxError(err) ? "js_syntax_error" : getErrorCode(err) ?? "user_runtime_error"
       )
     ),
     (err) => result.fail(err, "runtime_internal_error")

@@ -37,6 +37,11 @@ fn classify_runtime_error_code(code: Option<&str>) -> (FaultKind, FaultStage) {
         Some("cmd_newline_in_args") => (FaultKind::CmdNewlineInArgs, FaultStage::RuntimeHelper),
         Some("pwsh_script_too_long") => (FaultKind::PwshScriptTooLong, FaultStage::RuntimeHelper),
         Some("helper_invalid_args") => (FaultKind::HelperInvalidArgs, FaultStage::RuntimeHelper),
+        Some("stash_invalid_key") => (FaultKind::StashInvalidKey, FaultStage::RuntimeHelper),
+        Some("stash_not_serializable") => (FaultKind::StashNotSerializable, FaultStage::RuntimeHelper),
+        Some("stash_quota_exceeded") => (FaultKind::StashQuotaExceeded, FaultStage::RuntimeHelper),
+        Some("stash_io_error") => (FaultKind::StashIoError, FaultStage::RuntimeHelper),
+        Some("stash_corrupt") => (FaultKind::StashCorrupt, FaultStage::RuntimeHelper),
         Some("user_runtime_error") => (FaultKind::UserRuntimeError, FaultStage::RuntimeExec),
         _ => (FaultKind::RuntimeErrorUnclassified, FaultStage::RuntimeExec),
     }
@@ -203,6 +208,11 @@ mod tests {
             ("cmd_newline_in_args", FaultKind::CmdNewlineInArgs, FaultStage::RuntimeHelper),
             ("pwsh_script_too_long", FaultKind::PwshScriptTooLong, FaultStage::RuntimeHelper),
             ("helper_invalid_args", FaultKind::HelperInvalidArgs, FaultStage::RuntimeHelper),
+            ("stash_invalid_key", FaultKind::StashInvalidKey, FaultStage::RuntimeHelper),
+            ("stash_not_serializable", FaultKind::StashNotSerializable, FaultStage::RuntimeHelper),
+            ("stash_quota_exceeded", FaultKind::StashQuotaExceeded, FaultStage::RuntimeHelper),
+            ("stash_io_error", FaultKind::StashIoError, FaultStage::RuntimeHelper),
+            ("stash_corrupt", FaultKind::StashCorrupt, FaultStage::RuntimeHelper),
             ("user_runtime_error", FaultKind::UserRuntimeError, FaultStage::RuntimeExec),
         ];
         for (code, kind, stage) in cases {

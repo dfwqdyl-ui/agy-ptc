@@ -2,15 +2,21 @@
 //!
 //! - `server`：ServerHandler（握手信息、tools/list、tools/call 分发）
 //! - `tools`：工具定义（名称、描述、inputSchema）与参数解析
-//! - `cleanup`：启动时清理旧的落盘文件和临时脚本
+//! - `cleanup`：启动时清理旧的落盘文件、临时脚本和暂存会话
 
 mod cleanup;
 mod server;
 mod tools;
 
+use std::sync::Arc;
+use std::time::Duration;
+
 use rmcp::ServiceExt;
 
-use crate::stats;
+use crate::{stats, supervisor};
+
+/// 退出时等在途请求和阻塞线程结束的上限。
+const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// `agy-ptc mcp` 入口。
 pub fn run() {
@@ -19,15 +25,20 @@ pub fn run() {
     cleanup::remove_stale_files();
     stats::cleanup_expired_on_startup();
     let (stats_writer, stats_drain) = stats::start_writer();
+    let stash = Arc::new(supervisor::SessionStashOwner::default());
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio runtime");
     rt.block_on(async {
-        match server::Ptc::new(stats_writer).serve(rmcp::transport::stdio()).await {
+        match server::Ptc::new(stats_writer, stash.clone()).serve(rmcp::transport::stdio()).await {
             Ok(running) => {
                 let _ = running.waiting().await;
             }
             Err(e) => eprintln!("agy-ptc: serve error: {e:?}"),
         }
     });
+    // 先结束运行时，让在途的 Node 随 Job 一起终止，再删会话目录。输出管道先断而 stdin 仍开着时，
+    // 直接析构可能一直等 stdin 的阻塞读，所以限时；超时后仍尽力清理。
+    rt.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
+    stash.close();
     stats_drain.drain(stats::SHUTDOWN_DRAIN_TIMEOUT);
 }
 
