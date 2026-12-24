@@ -1,6 +1,6 @@
 //! 文档与常量一致性守卫：README 里的硬上限、清理阈值、并发数字，正式变量表，以及代码读取的变量都已登记。
 
-use super::doc_facts::{assert_labeled_number, assert_number, has_labeled_number, has_number, list_section, read};
+use super::doc_facts::{assert_number, has_labeled_number, has_number, list_section, read};
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -55,21 +55,6 @@ fn readme_helper_concurrency_row_matches_constants() {
         HELPER_CONCURRENCY,
         ("config::HELPER_CONCURRENCY_CAP", HELPER_CONCURRENCY_CAP),
         ("config::DEFAULT_HELPER_CONCURRENCY", DEFAULT_HELPER_CONCURRENCY),
-    );
-}
-
-/// 路由规则整份进模型上下文，不超过 30 行；里面的默认命令并发数与常量一致。
-#[test]
-fn routing_rules_fit_30_lines_and_match_helper_concurrency() {
-    const RULES: &str = "plugin/rules/AGENTS.md";
-    let lines = read(RULES).lines().count();
-    assert!(lines <= 30, "{RULES} 有 {lines} 行，超过 30 行");
-    assert_labeled_number(
-        RULES,
-        "config::DEFAULT_HELPER_CONCURRENCY (src/config.rs)",
-        "默认同时运行",
-        &DEFAULT_HELPER_CONCURRENCY.to_string(),
-        "条",
     );
 }
 

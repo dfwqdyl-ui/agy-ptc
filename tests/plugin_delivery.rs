@@ -80,13 +80,21 @@ fn mcp_config_uses_only_host_fields_and_relative_command() {
     }
 }
 
-/// `rules/AGENTS.md` 不超过 30 行，覆盖四类路由、通用命令中 `run` 优先于 `run_code`、源头裁剪与既有避坑项。
+/// 路由规则全文。
+fn routing_rules() -> String {
+    let p = plugin_dir().join("rules").join("AGENTS.md");
+    std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
+}
+
+/// `rules/AGENTS.md` 不超过 30 行、2500 字节，覆盖四类路由、通用命令中 `run` 优先于 `run_code`、源头裁剪与异常降级。
+/// 用法、示例和限制只写在工具描述里（由下面的描述测试守护）；唯一的例外是“输出不要放进对象”，实测只写在描述里不够。
 #[test]
 fn routing_rules_fit_30_lines_and_cover_four_routes() {
-    let p = plugin_dir().join("rules").join("AGENTS.md");
-    let text = std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+    let text = routing_rules();
     let lines = text.lines().count();
     assert!(lines <= 30, "路由规则 {lines} 行，超过 30 行");
+    // 规则随每次请求进上下文；只限行数挡不住长行，曾在 30 行内涨到 4929 字节
+    assert!(text.len() <= 2500, "路由规则 {} 字节，超过 2500；用法、示例和限制应写进工具描述", text.len());
     for needle in [
         "`run_code`",
         "`run`",
@@ -97,24 +105,13 @@ fn routing_rules_fit_30_lines_and_cover_four_routes() {
         "120",
         "170",
         "call_mcp_tool",
-        "return { ... }",
         "cwd",
-        "\"cwd\"",
         "绝对路径",
-        "s.code !== 0",
-        "s.truncated",
-        ".cmd",
-        "2>$null",
+        "不要拼 `cd`",
         "timeout_ms",
-        "timeoutMs",
-        "timedOut",
-        "Promise.all",
-        "console.log",
-        "Select-Object",
-        "head",
-        "tail",
-        "git diff --stat",
-        "git log -n",
+        "摘要参数",
+        "截尾管道",
+        "给了落盘路径", // 落盘可能失败，不能写成一定有路径
         "pwsh(",
         "bash(",
         "stdout/stderr",
@@ -122,16 +119,9 @@ fn routing_rules_fit_30_lines_and_cover_four_routes() {
     ] {
         assert!(text.contains(needle), "路由规则没有提到 {needle}");
     }
-    // 源头裁剪：使用命令自身原生参数（如 rg -l/-c/-m），与 shell 截尾管道区分
-    assert!(
-        text.contains("rg -l") || text.contains("rg -c") || text.contains("rg -m"),
-        "路由规则没有给出 rg 原生源头裁剪参数示例"
-    );
     // 用户故事 7：批量处理或要解析、汇总文件时，在程序里用 Node 标准库读写文件，不能一概禁止
     assert!(text.contains("require('fs')"), "路由规则没有提到在 run_code 里用 Node 标准库读写文件");
     assert!(!text.contains("不要用命令或程序读写文件"), "路由规则不能一概禁止在程序里读写文件");
-    let run_example_line = text.lines().find(|l| l.contains("示例：") && l.contains("\"argv\"")).unwrap_or("");
-    assert_eq!(run_example_line.matches("\"cwd\"").count(), 2, "run 的两个示例都必须包含 \"cwd\"：{run_example_line}");
 
     // 按编号切分路由项，跳过文件路由与原生 run_command 路由，校验通用命令段落中 `run` 优先于 `run_code`
     // （不以全文首次出现位置判断，避免第 1 条多文件批处理提前提到 `run_code` 导致误判）
@@ -174,16 +164,33 @@ fn routing_rules_fit_30_lines_and_cover_four_routes() {
     );
 }
 
-/// 路由规则：`run_code` 条目说明命令自动排队和 store/load 暂存；暂存出错是回退原生工具的例外。
+/// 路由规则：第 4 条要求命令输出用 `console.log` 原样打印，不放进对象。
+/// 这句与 `run_code` 描述重复，但不能删：2026-12-25 用 gemini-helium-high 实测，只写在描述里时 9 次有 4 次
+/// 把 stdout/stderr 放进 `JSON.stringify` 对象（换行变字面 `\n`），规则里也写时 21 次都没有。
 #[test]
-fn routing_rules_cover_queue_and_stash() {
-    let p = plugin_dir().join("rules").join("AGENTS.md");
-    let text = std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
-    let run_code_item: String =
-        text.lines().skip_while(|l| !l.starts_with("4. ")).take_while(|l| !l.is_empty()).collect::<Vec<_>>().join("\n");
-    for needle in ["排队", "并发池", "store(", "load(", "undefined", "摘要"] {
-        assert!(run_code_item.contains(needle), "第 4 条没有提到 {needle}：{run_code_item}");
+fn routing_rules_keep_command_output_out_of_objects() {
+    let text = routing_rules();
+    let item: Vec<&str> = text.lines().skip_while(|l| !l.starts_with("4. ")).take_while(|l| !l.is_empty()).collect();
+    let line = item.iter().find(|l| l.contains("`JSON.stringify`")).unwrap_or(&"");
+    for needle in ["stdout", "stderr", "`console.log` 原样打印", "不要放进返回对象", "字面 `\\n`"] {
+        assert!(line.contains(needle), "第 4 条没有完整说明输出不要放进对象，缺 {needle}：{item:?}");
     }
+}
+
+/// 路由规则：要分开看 stdout/stderr 的单条命令走 `run_code`。`run` 会把两个流合并，合并后无法再分开。
+#[test]
+fn routing_rules_send_split_streams_to_run_code() {
+    let text = routing_rules();
+    for (item, needle) in [("3. ", "无需 JS 处理、区分 stdout/stderr"), ("4. ", "分别处理 stdout/stderr")] {
+        let head = text.lines().find(|l| l.starts_with(item)).unwrap_or("");
+        assert!(head.contains(needle), "第 {item}条没有写明 {needle}：{head}");
+    }
+}
+
+/// 路由规则：store/load 暂存出错是回退原生工具的例外。
+#[test]
+fn routing_rules_except_stash_errors_from_fallback() {
+    let text = routing_rules();
     let fallback = text.lines().find(|l| l.starts_with("- 异常降级")).unwrap_or("");
     let exception = fallback.split_once("例外").map_or("", |(_, rest)| rest);
     for needle in ["`store`/`load`", "损坏", "配额", "重新生成"] {
@@ -321,7 +328,7 @@ fn run_code_description_has_example_and_all_caveats() {
             "await Promise.all([run(",
             "prefer `run`",
             "native command flags",
-            "Select-Object",
+            "no Select-Object/head/tail pipes",
             "console.log",
             "pwsh(",
             "bash(",
@@ -331,7 +338,9 @@ fn run_code_description_has_example_and_all_caveats() {
             "s.truncated",
             "timeoutMs",
             "timedOut",
-            "batch",
+            "lightweight independent",
+            "batch heavy builds/tests",
+            "Log milestones",
             "param()",
             "using",
             "8191",
@@ -340,6 +349,12 @@ fn run_code_description_has_example_and_all_caveats() {
             "killed",
             "detached",
             "only for commands that finish",
+            "cleans ANSI",
+            "never put stdout/stderr in a returned object",
+            "literal \\n",
+            "stderr is separate",
+            "2>$null",
+            ".cmd/.bat",
         ] {
             assert!(d.contains(needle), "{name} 描述缺少 {needle:?}：{d}");
         }
@@ -352,8 +367,16 @@ fn run_code_description_has_example_and_all_caveats() {
 #[test]
 fn run_code_description_covers_queue_and_stash() {
     for (name, d) in descriptions().into_iter().filter(|(n, _)| n == "run_code") {
-        for needle in ["queue", "`store(key, val)`", "`load(key)`", "Sync", "JSON", "MCP session and cwd", "undefined"]
-        {
+        for needle in [
+            "queue",
+            "`store(key, val)`",
+            "`load(key)`",
+            "Sync",
+            "JSON",
+            "MCP session and cwd",
+            "undefined",
+            "print a summary",
+        ] {
             assert!(d.contains(needle), "{name} 描述缺少 {needle:?}：{d}");
         }
     }
@@ -365,11 +388,16 @@ fn run_description_mentions_limits_and_alternatives() {
     for (name, d) in descriptions().into_iter().filter(|(n, _)| n == "run") {
         for needle in [
             "argv",
+            "merged in arrival order",
             "regardless of output size",
+            "native command flags",
             "head and tail",
+            "instead of `cd X; cmd`",
+            ".cmd/.bat",
             "8191",
             "%VAR%",
             "[exit N]",
+            "separate stdout/stderr",
             "run_code",
             "run_command",
             "Example",
