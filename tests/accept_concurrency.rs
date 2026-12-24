@@ -278,13 +278,7 @@ fn aggregate_capture_memory_is_bounded() {
     // 单条保留多少取决于抢到的额度，只能断言非空；运行时读到的原始字节总数则是确定的
     assert!(v["sum"].as_array().unwrap().iter().all(|s| s[4].as_u64().unwrap() > 0), "{v}");
     assert!(c.shutdown_graceful(Duration::from_secs(10)).1);
-    let records: Vec<Value> = std::fs::read_dir(&stats_dir)
-        .unwrap()
-        .flat_map(|e| {
-            let text = std::fs::read_to_string(e.unwrap().path()).unwrap();
-            text.lines().map(|l| serde_json::from_str(l).unwrap()).collect::<Vec<Value>>()
-        })
-        .collect();
+    let records = common::read_stats(&stats_dir);
     assert_eq!(records.len(), 1, "{records:?}");
     let helpers = &records[0]["helpers"];
     assert_eq!((&helpers["run"], &helpers["helper_bytes"]), (&json!(N), &json!(N * 33 * MB)), "{helpers}");

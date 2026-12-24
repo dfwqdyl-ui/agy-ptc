@@ -949,49 +949,49 @@ pub fn assert_frozen_top_level(v: &Value) {
     assert_eq!(v["schema_version"], 1);
 }
 
-// ---- 暂存（store/load）用例共用（tests/stash.rs、stash_lock.rs） ----
+/// 统计目录里的全部记录；目录还没建时为空。末尾没写完的一行（服务端异步写盘）不算，完整的坏行直接失败。
+pub fn read_stats(dir: &Path) -> Vec<Value> {
+    let files = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path());
+    let text: String = files
+        .filter(|p| p.extension().is_some_and(|x| x == "jsonl"))
+        .map(|p| std::fs::read_to_string(p).unwrap())
+        .collect();
+    let lines = text.split_inclusive('\n').filter(|l| l.ends_with('\n'));
+    lines.map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("{e}: {l}"))).collect()
+}
+
+// ---- run_code 用例底座（tests/helper_queue.rs、stash.rs、stash_lock.rs） ----
 
 /// 一个用例的工作目录、服务端临时根、统计目录和服务端。
-pub struct StashCase {
+pub struct Case {
     pub client: Client,
     /// 默认 cwd，也放闸门文件。
     pub dir: PathBuf,
     pub temp: PathBuf,
     stats: PathBuf,
+    /// 每段程序前面的 JS；能用 `fs`、`path`、`DIR`（工作目录）、`TEMP`（临时根）。
+    prelude: &'static str,
     _root: TempRoot,
 }
 
-impl StashCase {
-    pub fn new(h: Handshake, tag: &str, extra: &[(&str, &str)]) -> StashCase {
+impl Case {
+    pub fn new(h: Handshake, tag: &str, prelude: &'static str, s: Spawn) -> Case {
         let root = temp_root(tag);
         let (dir, temp, stats) = (root.join("work"), root.join("temp"), root.join("stats"));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::create_dir_all(&temp).unwrap();
-        let client = Self::connect(h, &temp, &stats, extra);
-        StashCase { client, dir, temp, stats, _root: root }
+        let s = s
+            .env("AGY_PTC_TEST_TEMP_DIR", temp.to_string_lossy())
+            .env("AGY_PTC_TEST_STATS_DIR", stats.to_string_lossy());
+        Case { client: Client::connect_with(h, s), dir, temp, stats, prelude, _root: root }
     }
 
-    fn connect(h: Handshake, temp: &Path, stats: &Path, extra: &[(&str, &str)]) -> Client {
-        let stats = stats.to_string_lossy();
-        let mut envs = vec![("AGY_PTC_TEST_STATS_DIR", &*stats)];
-        envs.extend_from_slice(extra);
-        connect_in(h, temp, &envs)
-    }
-
-    /// 程序前导：`mark(n)`/`until(n)` 经工作目录里的文件与测试同步（都阻塞 Node 主线程）；
-    /// `hook(方法, fn)` 包装 `fs` 的同步方法，`fn` 的第一个参数是原方法。
     fn program(&self, body: &str) -> String {
         format!(
             r#"const fs = require("node:fs"), path = require("node:path"), DIR = {dir}, TEMP = {temp};
-            const real = {{ ...fs }};
-            const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-            const mark = (n) => real.writeFileSync(path.join(DIR, n), "");
-            const until = (n) => {{
-              for (const end = Date.now() + 30000; !real.existsSync(path.join(DIR, n)); pause(5))
-                if (Date.now() > end) throw new Error("gate timeout: " + n);
-            }};
-            const hook = (name, fn) => {{ const orig = fs[name]; fs[name] = (...a) => fn(orig, ...a); }};
+            {prelude}
             {body}"#,
+            prelude = self.prelude,
             dir = path_js(&self.dir),
             temp = path_js(&self.temp),
         )
@@ -1031,6 +1031,31 @@ impl StashCase {
         std::fs::write(self.dir.join(name), "").unwrap();
     }
 
+    /// 等统计里出现 `n` 条记录后返回全部记录（服务端异步写盘）。
+    pub fn records(&self, n: usize) -> Vec<Value> {
+        assert!(wait_until(Duration::from_secs(10), || read_stats(&self.stats).len() >= n), "统计记录不足 {n} 条");
+        read_stats(&self.stats)
+    }
+}
+
+// ---- 暂存（store/load）用例共用（tests/stash.rs、stash_lock.rs） ----
+
+/// `mark(n)`/`until(n)` 经工作目录里的文件与测试同步（都阻塞 Node 主线程）；
+/// `hook(方法, fn)` 包装 `fs` 的同步方法，`fn` 的第一个参数是原方法。
+const STASH_PRELUDE: &str = r#"const real = { ...fs };
+            const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+            const mark = (n) => real.writeFileSync(path.join(DIR, n), "");
+            const until = (n) => {
+              for (const end = Date.now() + 30000; !real.existsSync(path.join(DIR, n)); pause(5))
+                if (Date.now() > end) throw new Error("gate timeout: " + n);
+            };
+            const hook = (name, fn) => { const orig = fs[name]; fs[name] = (...a) => fn(orig, ...a); };"#;
+
+impl Case {
+    pub fn stash(h: Handshake, tag: &str, extra: &[(&str, &str)]) -> Case {
+        Case::new(h, tag, STASH_PRELUDE, extra.iter().fold(Spawn::default(), |s, (k, v)| s.env(k, *v)))
+    }
+
     pub fn marked(&self, name: &str) -> bool {
         self.dir.join(name).exists()
     }
@@ -1057,23 +1082,9 @@ impl StashCase {
     pub fn into_client(self) -> (Client, TempDirOf) {
         (self.client, TempDirOf { temp: self.temp, _root: self._root })
     }
-
-    /// 等统计里出现 `n` 条记录后返回全部记录（服务端异步写盘）。
-    pub fn records(&self, n: usize) -> Vec<Value> {
-        let read = || -> Vec<Value> {
-            let files = std::fs::read_dir(&self.stats).into_iter().flatten().flatten();
-            let text: String = files
-                .filter(|e| e.path().extension().is_some_and(|x| x == "jsonl"))
-                .map(|e| std::fs::read_to_string(e.path()).unwrap())
-                .collect();
-            text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
-        };
-        assert!(wait_until(Duration::from_secs(10), || read().len() >= n), "统计记录不足 {n} 条");
-        read()
-    }
 }
 
-/// `StashCase` 拆开后剩下的临时根（解引用为服务端的临时根路径）。
+/// `Case` 拆开后剩下的临时根（解引用为服务端的临时根路径）。
 pub struct TempDirOf {
     temp: PathBuf,
     _root: TempRoot,

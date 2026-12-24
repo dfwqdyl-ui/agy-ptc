@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use common::{Client, Handshake, StashCase, connect_in, names_in, run_json, set_age, subdirs, wait_until};
+use common::{Case, Client, Handshake, connect_in, names_in, run_json, set_age, subdirs, wait_until};
 
 const IO_ERROR: &str = "the stash directory is not accessible";
 
@@ -16,7 +16,7 @@ const IO_ERROR: &str = "the stash directory is not accessible";
 #[test]
 fn values_survive_across_calls_and_can_be_deleted() {
     for h in Handshake::ALL {
-        let mut c = StashCase::new(h, "stash-basic", &[]);
+        let mut c = Case::stash(h, "stash-basic", &[]);
         // 第一次 store 之前：读和删都成功，且不建目录
         let v = c.json(r#"return [load("k") === undefined, store("k", undefined) === undefined];"#);
         assert_eq!(v, json!([true, true]), "{h:?}");
@@ -37,7 +37,7 @@ fn values_survive_across_calls_and_can_be_deleted() {
 #[test]
 fn keys_are_case_sensitive_and_validated() {
     for h in Handshake::ALL {
-        let mut c = StashCase::new(h, "stash-keys", &[]);
+        let mut c = Case::stash(h, "stash-keys", &[]);
         c.ok(
             r#"for (const k of ["Foo", "foo", "NUL", "nul", "CON", "COM1", "a..b", "-", "_x.json", "x".repeat(64)]) store(k, k);"#,
         );
@@ -55,7 +55,7 @@ fn keys_are_case_sensitive_and_validated() {
 #[test]
 fn to_json_may_be_slow_and_reenter_the_stash() {
     for h in Handshake::ALL {
-        let mut c = StashCase::new(h, "stash-tojson", &[]);
+        let mut c = Case::stash(h, "stash-tojson", &[]);
         let v = c.json(
             r#"store("inner", 0);
             store("outer", { toJSON() { store("inner", 1); pause(700); return { inner: load("inner") }; } });
@@ -74,7 +74,7 @@ fn quotas_reject_without_touching_old_values() {
         ("AGY_PTC_TEST_STASH_MAX_KEYS", "3"),
     ];
     for h in Handshake::ALL {
-        let mut c = StashCase::new(h, "stash-quota", &env);
+        let mut c = Case::stash(h, "stash-quota", &env);
         // text(n)：JSON 正好 n 字节的字符串
         let v = c.json(
             r#"const text = (n) => "x".repeat(n - 2);
@@ -117,7 +117,7 @@ fn stash_errors_are_attributed_on_every_exit() {
         "(async () => { @; })(); await new Promise(() => setTimeout(() => {}, 20000));",
     ];
     for h in Handshake::ALL {
-        let mut c = StashCase::new(h, "stash-attr", &[("AGY_PTC_TEST_STASH_KEY_CAP_BYTES", "100")]);
+        let mut c = Case::stash(h, "stash-attr", &[("AGY_PTC_TEST_STASH_KEY_CAP_BYTES", "100")]);
         c.ok(r#"store("ok", 1);"#);
         let dir = c.stash_dir();
         std::fs::write(dir.join("k-626164.json"), r#"{"secret": "s3cr3t"#).unwrap();
@@ -149,7 +149,7 @@ fn stash_errors_are_attributed_on_every_exit() {
 #[test]
 fn file_errors_are_redacted_and_keep_old_values() {
     for h in Handshake::ALL {
-        let mut c = StashCase::new(h, "stash-io", &[]);
+        let mut c = Case::stash(h, "stash-io", &[]);
         let v = c.json(
             r#"store("k", "old");
             const fail = (name, when, op, code = "EIO", times = Infinity) => {
@@ -196,7 +196,7 @@ fn file_errors_are_redacted_and_keep_old_values() {
 #[test]
 fn unusable_stash_only_fails_store_and_load() {
     for h in Handshake::ALL {
-        let mut c = StashCase::new(h, "stash-null", &[]);
+        let mut c = Case::stash(h, "stash-null", &[]);
         std::fs::write(c.temp.join("stash"), "x").unwrap();
         let v = c.json(
             r#"const message = (f) => { try { f(); return "ok"; } catch (e) { return e.name + ": " + e.message; } };
@@ -216,7 +216,7 @@ fn unusable_stash_only_fails_store_and_load() {
 /// 暂存目录的位置上是个普通文件：不当作"没有这个键"，三种操作都报 I/O 错误。
 #[test]
 fn stash_path_occupied_by_a_file_is_an_io_error() {
-    let mut c = StashCase::new(Handshake::Discover, "stash-file", &[]);
+    let mut c = Case::stash(Handshake::Discover, "stash-file", &[]);
     c.ok(r#"store("k", 1);"#);
     let dir = c.stash_dir();
     std::fs::remove_dir_all(&dir).unwrap();
@@ -235,8 +235,8 @@ fn meta_reports_counts_only() {
         for (const d of fs.readdirSync(runs)) fs.copyFileSync(path.join(runs, d, "meta.json"), path.join(DIR, "meta.json"));
     });"#;
     for h in Handshake::ALL {
-        let mut c = StashCase::new(h, "stash-meta", &[]);
-        let meta = |c: &mut StashCase, body: &str| -> Value {
+        let mut c = Case::stash(h, "stash-meta", &[]);
+        let meta = |c: &mut Case, body: &str| -> Value {
             c.ok(&format!("{copy} {body}"));
             serde_json::from_slice(&std::fs::read(c.dir.join("meta.json")).unwrap()).unwrap()
         };
@@ -260,7 +260,7 @@ fn meta_reports_counts_only() {
 #[test]
 fn unused_stash_leaves_no_trace() {
     for h in Handshake::ALL {
-        let mut c = StashCase::new(h, "stash-unused", &[]);
+        let mut c = Case::stash(h, "stash-unused", &[]);
         let r = c.client.call_text(
             "run",
             json!({ "argv": [common::node_exe().to_string_lossy(), "-e", "0"], "cwd": c.dir.to_string_lossy() }),
@@ -303,7 +303,7 @@ fn shares(c: &mut Client, writer: &str, reader: &str) -> bool {
 #[test]
 fn one_directory_has_one_stash_however_cwd_is_spelled() {
     for h in Handshake::ALL {
-        let mut c = StashCase::new(h, "stash-cwd", &[]);
+        let mut c = Case::stash(h, "stash-cwd", &[]);
         let real = c.dir.join("RealDir");
         std::fs::create_dir(&real).unwrap();
         std::fs::create_dir(c.dir.join("Other")).unwrap();
@@ -337,7 +337,7 @@ fn one_directory_has_one_stash_however_cwd_is_spelled() {
 /// UNC 路径：主机名和共享名不分大小写，`\\?\UNC\` 与普通写法相同。
 #[test]
 fn unc_spellings_share_one_stash() {
-    let mut c = StashCase::new(Handshake::Discover, "stash-unc", &[]);
+    let mut c = Case::stash(Handshake::Discover, "stash-unc", &[]);
     let local = c.dir.to_str().unwrap().to_string();
     let (drive, rest) = (local[..1].to_string(), local[2..].to_string());
     let unc = format!(r"\\localhost\{drive}${rest}");
@@ -353,7 +353,7 @@ fn unc_spellings_share_one_stash() {
 /// 大小写敏感目录里只差大小写的两个目录是两份暂存。
 #[test]
 fn case_sensitive_siblings_do_not_share() {
-    let mut c = StashCase::new(Handshake::Discover, "stash-cs", &[]);
+    let mut c = Case::stash(Handshake::Discover, "stash-cs", &[]);
     let parent = c.dir.join("cs");
     std::fs::create_dir(&parent).unwrap();
     // 打开该属性要"删除子文件夹和文件"权限，继承来的"修改"权限不含它：给测试自己的这个目录补上
@@ -375,7 +375,7 @@ fn case_sensitive_siblings_do_not_share() {
 #[test]
 fn sessions_are_isolated_and_removed_on_exit() {
     for h in Handshake::ALL {
-        let mut a = StashCase::new(h, "stash-sessions", &[]);
+        let mut a = Case::stash(h, "stash-sessions", &[]);
         let mut b = connect_in(h, &a.temp, &[]);
         let cwd = a.dir.to_str().unwrap().to_string();
         a.ok(r#"store("k", "a");"#);
@@ -394,7 +394,7 @@ fn sessions_are_isolated_and_removed_on_exit() {
 #[test]
 fn exit_waits_for_inflight_writers_before_removing_the_session() {
     for h in Handshake::ALL {
-        let mut c = StashCase::new(h, "stash-exit", &[]);
+        let mut c = Case::stash(h, "stash-exit", &[]);
         c.start(
             r#"fs.writeFileSync(path.join(DIR, "node.pid"), String(process.pid));
             for (let i = 0; ; i++) { store("k" + (i % 8), "x".repeat(10000)); if (i === 8) mark("writing"); }"#,
@@ -413,7 +413,7 @@ fn exit_waits_for_inflight_writers_before_removing_the_session() {
 #[test]
 fn broken_stdout_with_open_stdin_still_exits_and_cleans_up() {
     for h in Handshake::ALL {
-        let mut c = StashCase::new(h, "stash-stdout", &[]);
+        let mut c = Case::stash(h, "stash-stdout", &[]);
         c.ok(r#"store("k", 1);"#);
         let t = Instant::now();
         c.client.break_stdout();
@@ -432,7 +432,7 @@ fn broken_stdout_with_open_stdin_still_exits_and_cleans_up() {
 fn startup_removes_only_abandoned_sessions() {
     const H: u64 = 3600;
     for h in Handshake::ALL {
-        let mut live = StashCase::new(h, "stash-startup", &[]);
+        let mut live = Case::stash(h, "stash-startup", &[]);
         live.ok(r#"store("k", "live");"#);
         let (live_session, live_dir) = (live.sessions()[0].clone(), live.stash_dir());
         let stash = live.temp.join("stash");
@@ -538,7 +538,7 @@ fn startup_does_not_follow_a_junction_root() {
 #[test]
 fn long_paths_work_end_to_end() {
     for h in Handshake::ALL {
-        let mut c = StashCase::new(h, "stash-long", &[]);
+        let mut c = Case::stash(h, "stash-long", &[]);
         let mut temp = c.temp.join("deep");
         while temp.as_os_str().len() < 230 {
             temp = temp.join("d".repeat(40));
@@ -570,7 +570,7 @@ fn long_paths_work_end_to_end() {
 /// 所有者锁在会话期间一直独占打开。
 #[test]
 fn owner_lock_is_held_for_the_whole_session() {
-    let mut c = StashCase::new(Handshake::Initialize, "stash-owner", &[]);
+    let mut c = Case::stash(Handshake::Initialize, "stash-owner", &[]);
     c.ok(r#"store("k", 1);"#);
     let lock = c.sessions()[0].join(".owner.lock");
     let open = || std::fs::OpenOptions::new().read(true).share_mode(0).open(&lock);

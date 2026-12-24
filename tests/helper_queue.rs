@@ -1,91 +1,46 @@
 //! run_code 内 run()/pwsh()/bash() 共享的并发队列（主接缝黑盒）。
 //!
 //! - 并发上限用正式变量 `AGY_PTC_HELPER_CONCURRENCY` 设在服务端环境里（由监管进程读取、经负载下发）。
-//! - 可控放行：`gate.cjs` 启动时写 `<名字>.started`，等到 `<名字>.go` 出现才退出（最多 30 秒）。
+//! - 可控放行：`gate.cjs` 启动时写 `<名字>.started`，等到 `<名字>` 出现才退出（最多 30 秒）。
 //! - 运行时写出的 `meta.json` 随结果目录一起删除，用例程序在 `exit` 事件里把它复制出来再断言 `stats`。
 mod common;
 
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use common::{Client, Handshake, Spawn, TempRoot, js_str, path_js, wait_until};
+use common::{Case, Client, Handshake, Spawn, js_str, wait_until};
 
 const LIMIT: &str = "AGY_PTC_HELPER_CONCURRENCY";
 const LIMIT_CAP: &str = "AGY_PTC_TEST_HELPER_CONCURRENCY_CAP";
 
-/// 一个用例的工作目录、服务端临时根和以指定上限启动的服务端。
-struct Case {
-    client: Client,
-    /// 程序的 cwd，也放闸门文件。
-    dir: PathBuf,
-    temp: PathBuf,
-    _root: TempRoot,
-}
+/// `gate(name)` 启动闸门命令，`go(name)` 放行；退出时把 meta.json 复制到工作目录。
+const PRELUDE: &str = r#"process.on("exit", () => {
+              const runs = path.join(TEMP, "runs");
+              for (const d of fs.readdirSync(runs)) fs.copyFileSync(path.join(runs, d, "meta.json"), path.join(DIR, "meta.json"));
+            });
+            const gate = (name) => run(process.execPath, [path.join(DIR, "gate.cjs"), name]);
+            const go = (name) => fs.writeFileSync(path.join(DIR, name), "");
+            const js = (code, opts) => run(process.execPath, ["-e", code], opts);"#;
 
 impl Case {
-    /// `limit` 为 None 时不设变量（默认 8）。
-    fn new(h: Handshake, tag: &str, limit: Option<&str>) -> Case {
-        let root = common::temp_root(tag);
-        let (dir, temp) = (root.join("work"), root.join("temp"));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("gate.cjs"),
-            "const fs = require('fs'); const f = __dirname + '/' + process.argv[2];\n\
-             fs.writeFileSync(f + '.started', ''); setTimeout(() => process.exit(9), 30000);\n\
-             setInterval(() => fs.existsSync(f + '.go') && process.exit(0), 10);\n",
-        )
-        .unwrap();
-        let mut s = Spawn::default()
-            .env("AGY_PTC_TEST_TEMP_DIR", temp.to_string_lossy())
-            .env("AGY_PTC_TEST_STATS_DIR", root.join("stats").to_string_lossy());
-        s = match limit {
+    /// 以指定上限启动服务端；`limit` 为 None 时不设变量（默认 8）。
+    fn queue(h: Handshake, tag: &str, limit: Option<&str>) -> Case {
+        let s = Spawn::default().env_remove(LIMIT_CAP);
+        let s = match limit {
             Some(n) => s.env(LIMIT, n),
             None => s.env_remove(LIMIT),
         };
-        Case { client: Client::connect_with(h, s.env_remove(LIMIT_CAP)), dir, temp, _root: root }
-    }
-
-    /// 程序前导：`gate(name)` 启动闸门命令，`go(name)` 放行；退出时把 meta.json 复制到工作目录。
-    fn program(&self, body: &str) -> String {
-        format!(
-            r#"const fs = require("node:fs"), path = require("node:path"), DIR = {dir}, TEMP = {temp};
-            process.on("exit", () => {{
-              const runs = path.join(TEMP, "runs");
-              for (const d of fs.readdirSync(runs)) fs.copyFileSync(path.join(runs, d, "meta.json"), path.join(DIR, "meta.json"));
-            }});
-            const gate = (name) => run(process.execPath, [path.join(DIR, "gate.cjs"), name]);
-            const go = (name) => fs.writeFileSync(path.join(DIR, name + ".go"), "");
-            const js = (code, opts) => run(process.execPath, ["-e", code], opts);
-            {body}"#,
-            dir = path_js(&self.dir),
-            temp = path_js(&self.temp),
+        let c = Case::new(h, tag, PRELUDE, s);
+        std::fs::write(
+            c.dir.join("gate.cjs"),
+            "const fs = require('fs'); const f = __dirname + '/' + process.argv[2];\n\
+             fs.writeFileSync(f + '.started', ''); setTimeout(() => process.exit(9), 30000);\n\
+             setInterval(() => fs.existsSync(f) && process.exit(0), 10);\n",
         )
-    }
-
-    fn args(&self, body: &str) -> Value {
-        json!({ "code": self.program(body), "cwd": self.dir.to_string_lossy() })
-    }
-
-    fn start(&mut self, body: &str) -> i64 {
-        let (id, args) = (self.client.alloc_id(), self.args(body));
-        self.client.send_call(id, "run_code", args);
-        id
-    }
-
-    fn json(&mut self, body: &str) -> Value {
-        let args = self.args(body);
-        common::run_json(&mut self.client, args)
-    }
-
-    fn finish(&mut self, id: i64) -> (String, bool) {
-        common::text_of(&self.client.wait(id, Duration::from_secs(60)).expect("run_code response"))
-    }
-
-    fn go(&self, name: &str) {
-        std::fs::write(self.dir.join(format!("{name}.go")), "").unwrap();
+        .unwrap();
+        c
     }
 
     fn started(&self) -> BTreeSet<String> {
@@ -108,18 +63,6 @@ impl Case {
         let text = std::fs::read_to_string(self.dir.join("meta.json")).expect("meta.json copied on exit");
         serde_json::from_str::<Value>(&text).unwrap()["stats"].clone()
     }
-}
-
-fn read_error_codes(root: &Path) -> Vec<String> {
-    let mut out = vec![];
-    // 统计由服务端异步写盘，目录可能还没建
-    for e in std::fs::read_dir(root.join("stats")).into_iter().flatten() {
-        for line in std::fs::read_to_string(e.unwrap().path()).unwrap().lines() {
-            let v: Value = serde_json::from_str(line).unwrap();
-            out.push(v["error_code"].as_str().unwrap_or("").to_string());
-        }
-    }
-    out
 }
 
 /// 正式变量经监管进程钳位后下发：缺省/空/非法取 8，钳到 1–32；测试变量只能把硬上限调小，默认值也受它约束；argv 任务不下发。
@@ -169,7 +112,7 @@ fn helpers_share_one_fifo_queue() {
         return;
     }
     for h in Handshake::ALL {
-        let mut c = Case::new(h, "hq-fifo", Some("2"));
+        let mut c = Case::queue(h, "hq-fifo", Some("2"));
         let id = c.start(
             r#"process.env.AGY_PTC_HELPER_CONCURRENCY = "32";
             const unix = (p) => p.replaceAll("\\", "/");
@@ -207,7 +150,7 @@ fn helpers_share_one_fifo_queue() {
 #[test]
 fn default_limit_is_eight() {
     for h in Handshake::ALL {
-        let mut c = Case::new(h, "hq-default", None);
+        let mut c = Case::queue(h, "hq-default", None);
         let id = c.start(
             r#"return (await Promise.all(Array.from({ length: 12 }, (_, i) => gate(String(i))))).every((r) => r.code === 0);"#,
         );
@@ -261,7 +204,7 @@ fn queued_commands_keep_their_submitted_args_env_and_cwd() {
         return;
     }
     for h in Handshake::ALL {
-        let mut c = Case::new(h, "hq-frozen", Some("1"));
+        let mut c = Case::queue(h, "hq-frozen", Some("1"));
         for d in ["sub", "other", "other/sub"] {
             std::fs::create_dir_all(c.dir.join(d)).unwrap();
         }
@@ -301,17 +244,18 @@ fn queued_commands_keep_their_submitted_args_env_and_cwd() {
 /// 没给 cwd 的启动失败归因不变。
 #[test]
 fn launch_failure_after_queueing_is_attributed_with_the_frozen_cwd() {
-    let mut c = Case::new(Handshake::Discover, "hq-cwd-gone", Some("1"));
+    let mut c = Case::queue(Handshake::Discover, "hq-cwd-gone", Some("1"));
     for d in ["gone", "other/gone"] {
         std::fs::create_dir_all(c.dir.join(d)).unwrap();
     }
     std::fs::write(c.dir.join("broken.exe"), "not an executable").unwrap();
-    for (call, want) in [
+    let cases = [
         (r#"js("", { cwd: "gone" })"#, "helper_cwd_not_found"),
         (r#"run(path.join(DIR, "broken.exe"), [])"#, "cmd_spawn_failed"),
-    ] {
+    ];
+    for (i, (call, want)) in cases.into_iter().enumerate() {
         let body = format!(
-            r#"fs.rmSync("a.go", {{ force: true }});
+            r#"fs.rmSync("a", {{ force: true }});
             const blocker = gate("a");
             const job = {call};
             fs.rmSync("gone", {{ recursive: true, force: true }});
@@ -324,11 +268,7 @@ fn launch_failure_after_queueing_is_attributed_with_the_frozen_cwd() {
         assert!(is_error, "{call}: {text}");
         let s = c.stats();
         assert_eq!((&s["run"], &s["spawnError"], &s["queued"]), (&json!(2), &json!(1), &json!(1)), "{call}: {s}");
-        assert!(
-            wait_until(Duration::from_secs(5), || read_error_codes(&c._root).last().is_some_and(|x| x == want)),
-            "{call}: {:?}",
-            read_error_codes(&c._root)
-        );
+        assert_eq!(c.records(i + 1)[i]["error_code"], want, "{call}");
     }
 }
 
@@ -336,7 +276,7 @@ fn launch_failure_after_queueing_is_attributed_with_the_frozen_cwd() {
 #[test]
 fn invalid_calls_reject_immediately_while_all_slots_are_busy() {
     for h in Handshake::ALL {
-        let mut c = Case::new(h, "hq-reject", Some("1"));
+        let mut c = Case::queue(h, "hq-reject", Some("1"));
         std::fs::write(c.dir.join("x.cmd"), "@exit 0\r\n").unwrap();
         let v = c.json(
             r#"const blocker = gate("a");
@@ -379,7 +319,7 @@ fn invalid_calls_reject_immediately_while_all_slots_are_busy() {
 #[test]
 fn time_spent_in_the_queue_does_not_count_towards_timeout_ms() {
     for h in Handshake::ALL {
-        let mut c = Case::new(h, "hq-timeout", Some("1"));
+        let mut c = Case::queue(h, "hq-timeout", Some("1"));
         let v = c.json(
             r#"const t = Date.now();
             const first = js("setTimeout(() => {}, 2500)");
@@ -394,7 +334,7 @@ fn time_spent_in_the_queue_does_not_count_towards_timeout_ms() {
 #[test]
 fn failed_timed_out_and_orphaned_commands_give_their_slot_back() {
     for h in Handshake::ALL {
-        let mut c = Case::new(h, "hq-release", Some("1"));
+        let mut c = Case::queue(h, "hq-release", Some("1"));
         let _reaper = common::Reaper(c.dir.clone());
         std::fs::write(c.dir.join("broken.exe"), "not an executable").unwrap();
         let v = c.json(
@@ -428,7 +368,7 @@ fn bash_script_exists_only_while_holding_a_slot() {
         return;
     }
     for h in Handshake::ALL {
-        let mut c = Case::new(h, "hq-bash", Some("1"));
+        let mut c = Case::queue(h, "hq-bash", Some("1"));
         let v = c.json(
             r#"const scripts = path.join(TEMP, "bash-scripts");
             const blocker = gate("a");
@@ -450,7 +390,7 @@ fn half_written_bash_script_is_removed_before_the_slot_is_released() {
         return;
     }
     for h in Handshake::ALL {
-        let mut c = Case::new(h, "hq-bash-io", Some("1"));
+        let mut c = Case::queue(h, "hq-bash-io", Some("1"));
         let args = c.args(
             r#"const write = fs.writeFileSync;
             fs.writeFileSync = (f, data, opts) => {
@@ -471,18 +411,14 @@ fn half_written_bash_script_is_removed_before_the_slot_is_released() {
         assert_eq!(common::names_in(&c.temp.join("bash-scripts")), Vec::<String>::new(), "{h:?}");
         let s = c.stats();
         assert_eq!((&s["bash"], &s["spawnError"], &s["queued"]), (&json!(2), &json!(1), &json!(1)), "{h:?}: {s}");
-        assert!(
-            wait_until(Duration::from_secs(5), || read_error_codes(&c._root) == ["bash_script_io_error"]),
-            "{h:?}: {:?}",
-            read_error_codes(&c._root)
-        );
+        assert_eq!(c.records(1)[0]["error_code"], "bash_script_io_error", "{h:?}");
     }
 }
 
 /// 注册表里的 Git 安装根只查一次：多次 bash() 不重复派生 reg.exe。
 #[test]
 fn bash_queries_the_registry_only_once() {
-    let mut c = Case::new(Handshake::Discover, "hq-reg", None);
+    let mut c = Case::queue(Handshake::Discover, "hq-reg", None);
     let v = c.json(
         r#"const cp = require("node:child_process");
         const spawnSync = cp.spawnSync;
@@ -499,7 +435,7 @@ fn bash_queries_the_registry_only_once() {
 #[test]
 fn queued_commands_never_start_after_the_result_is_committed() {
     for h in Handshake::ALL {
-        let mut c = Case::new(h, "hq-commit", Some("1"));
+        let mut c = Case::queue(h, "hq-commit", Some("1"));
         let id = c.start(
             r#"process.on("unhandledRejection", () => fs.writeFileSync(path.join(DIR, "unhandled"), ""));
             const write = process.stdout.write.bind(process.stdout);
@@ -524,7 +460,7 @@ fn queued_commands_never_start_after_the_result_is_committed() {
 #[test]
 fn calls_made_after_the_result_is_committed_never_settle() {
     for h in Handshake::ALL {
-        let mut c = Case::new(h, "hq-late", None);
+        let mut c = Case::queue(h, "hq-late", None);
         let id = c.start(
             r#"const cp = require("node:child_process");
             const log = { calls: 0, settled: [], spawnSync: 0 };
@@ -561,7 +497,7 @@ fn commit_between_slot_handover_and_launch_stops_the_launch() {
     if common::git_bash().is_none() {
         return;
     }
-    let mut c = Case::new(Handshake::Discover, "hq-window", Some("1"));
+    let mut c = Case::queue(Handshake::Discover, "hq-window", Some("1"));
     for waiter in [r#"gate("b")"#, r#"bash("true")"#] {
         for hops in 0..6 {
             let body = format!(
@@ -595,7 +531,7 @@ fn commit_between_slot_handover_and_launch_stops_the_launch() {
 /// 64 条并发大输出：全部成功且内容完整，同时运行的不超过 8 条。
 #[test]
 fn sixty_four_large_outputs_all_complete_intact() {
-    let mut c = Case::new(Handshake::Discover, "hq-64", None);
+    let mut c = Case::queue(Handshake::Discover, "hq-64", None);
     let v = c.json(
         r#"const size = 1024 * 1024;
         const rs = await Promise.all(Array.from({ length: 64 }, (_, i) =>
@@ -615,7 +551,7 @@ fn sixty_four_large_outputs_all_complete_intact() {
 #[test]
 fn queued_commands_do_not_consume_the_shared_capture_budget() {
     for h in Handshake::ALL {
-        let mut c = Case::new(h, "hq-capture", Some("2"));
+        let mut c = Case::queue(h, "hq-capture", Some("2"));
         let mut args = c.args(
             r#"const out = (n) => js(`process.stdout.write("x".repeat(${n}))`).then((r) => [r.stdout.length, r.truncated]);
             const small = await Promise.all([400, 400, 400, 400, 400, 400].map(out));
@@ -634,7 +570,7 @@ fn queued_commands_do_not_consume_the_shared_capture_budget() {
 #[test]
 fn five_commands_do_not_queue_by_default() {
     for h in Handshake::ALL {
-        let mut c = Case::new(h, "hq-five", None);
+        let mut c = Case::queue(h, "hq-five", None);
         let v = c.json(
             r#"const git = (...a) => run("git", a);
             const rs = await Promise.all([git("--version"), git("help", "-a"), git("var", "GIT_EDITOR"), js("console.log(1)"), js("console.log(2)")]);

@@ -438,6 +438,18 @@ pub struct CallRecord {
     pub input_preview: Option<String>,
 }
 
+/// 单行记录的详细程度，由少到多；整行超限时从 `Full` 逐级往下降。
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Detail {
+    /// 只留核心字段。
+    Core,
+    /// 去掉调试上下文和排队/峰值/stash 埋点。
+    NoGauges,
+    /// 只去掉调试上下文。
+    NoContext,
+    Full,
+}
+
 impl CallRecord {
     /// 构造仅填 7 个必填核心字段的基础记录。
     pub fn new_minimal(ts: String, build: String, tool: Tool, outcome: Outcome, blame: Blame, total_ms: u64) -> Self {
@@ -508,16 +520,16 @@ impl CallRecord {
     /// 超限时依次省略：调试上下文 → 排队/峰值/stash 埋点 → 全部可选字段，核心字段始终完整落盘。
     pub fn serialize_line(&self) -> String {
         let max_json_bytes = MAX_LINE_BYTES - 1;
-        for (context, gauges) in [(true, true), (false, true), (false, false)] {
-            let line = self.to_json_string(context, gauges, true);
+        for detail in [Detail::Full, Detail::NoContext, Detail::NoGauges] {
+            let line = self.to_json_string(detail);
             if line.len() <= max_json_bytes {
                 return line;
             }
         }
-        self.to_json_string(false, false, false)
+        self.to_json_string(Detail::Core)
     }
 
-    fn to_json_string(&self, include_context: bool, include_gauges: bool, include_optional: bool) -> String {
+    fn to_json_string(&self, detail: Detail) -> String {
         let mut obj = Map::new();
         obj.insert("v".into(), Value::from(self.v));
         obj.insert("ts".into(), Value::from(self.ts.as_str()));
@@ -540,7 +552,7 @@ impl CallRecord {
             obj.insert("confidence".into(), Value::from(conf.as_str()));
         }
 
-        if include_optional {
+        if detail >= Detail::NoGauges {
             if let Some(os) = self.os_error {
                 obj.insert("os_error".into(), Value::from(os));
             }
@@ -590,12 +602,12 @@ impl CallRecord {
                 obj.insert("code_lines".into(), Value::from(cl));
             }
             if let Some(mut h) = self.helpers {
-                if !include_gauges {
+                if detail < Detail::NoContext {
                     (h.queued, h.peak_concurrency) = (None, None);
                 }
                 obj.insert("helpers".into(), h.to_json());
             }
-            if let Some(s) = self.stash.filter(|_| include_gauges) {
+            if let Some(s) = self.stash.filter(|_| detail >= Detail::NoContext) {
                 obj.insert("stash".into(), s.to_json());
             }
             if let Some(line) = self.error_line {
@@ -603,7 +615,7 @@ impl CallRecord {
             }
         }
 
-        if include_context {
+        if detail == Detail::Full {
             if let Some(cwd) = &self.cwd_name {
                 obj.insert("cwd_name".into(), Value::from(truncate_utf8(cwd, CWD_NAME_MAX_BYTES)));
             }

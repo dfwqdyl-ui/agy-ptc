@@ -7,7 +7,7 @@ mod common;
 use std::path::Path;
 use std::time::Duration;
 
-use common::{Handshake, StashCase, names_in, set_age};
+use common::{Case, Handshake, names_in, set_age};
 
 /// store 在锁内、已过配额检查、写临时文件之前停住：写 `<n>.in`，等 `<n>.go`。
 fn hold_store(n: &str) -> String {
@@ -19,7 +19,7 @@ fn hold_store(n: &str) -> String {
     )
 }
 
-fn lock_owner(c: &StashCase) -> String {
+fn lock_owner(c: &Case) -> String {
     std::fs::read_to_string(c.stash_dir().join(r".dir.lock\owner")).unwrap_or_default()
 }
 
@@ -38,7 +38,7 @@ fn only_one_of_two_processes_gets_the_last_quota_slot() {
             [("键数", vec![], fill_keys, 64), ("字节", vec![("AGY_PTC_TEST_STASH_DIR_CAP_BYTES", "100")], "", 1)]
         {
             let ctx = format!("{h:?} {what}");
-            let mut c = StashCase::new(h, "stash-last", &env);
+            let mut c = Case::stash(h, "stash-last", &env);
             c.ok(prepare);
             let a = c.start(&format!(r#"{} store("a", {value}); return "stored";"#, hold_store("a")));
             c.wait_mark("a.in");
@@ -58,7 +58,7 @@ fn only_one_of_two_processes_gets_the_last_quota_slot() {
 #[test]
 fn slow_writer_keeps_its_lock() {
     for h in Handshake::ALL {
-        let mut c = StashCase::new(h, "stash-slow", &[]);
+        let mut c = Case::stash(h, "stash-slow", &[]);
         let a = c.start(&format!(r#"{} store("k", "a"); return String(process.pid);"#, hold_store("a")));
         c.wait_mark("a.in");
         let b = c.start(r#"mark("b.start"); store("k", "b"); mark("b.done"); return load("k");"#);
@@ -76,7 +76,7 @@ fn slow_writer_keeps_its_lock() {
 #[test]
 fn overwrite_waits_for_an_open_reader() {
     for h in Handshake::ALL {
-        let mut c = StashCase::new(h, "stash-reader", &[]);
+        let mut c = Case::stash(h, "stash-reader", &[]);
         c.ok(r#"store("k", "old");"#);
         let a = c.start(
             r#"hook("fstatSync", (orig, ...a) => { mark("a.in"); until("a.go"); return orig(...a); });
@@ -96,7 +96,7 @@ fn overwrite_waits_for_an_open_reader() {
 #[test]
 fn releasing_never_touches_the_next_holders_lock() {
     for h in Handshake::ALL {
-        let mut c = StashCase::new(h, "stash-release", &[]);
+        let mut c = Case::stash(h, "stash-release", &[]);
         let a = c.start(
             r#"let lockFd = null;
             hook("openSync", (orig, p, ...a) => { const fd = orig(p, ...a); if (path.basename(String(p)) === "owner") lockFd = fd; return fd; });
@@ -123,7 +123,7 @@ fn releasing_never_touches_the_next_holders_lock() {
 #[test]
 fn late_reclaimer_cannot_steal_the_new_lock() {
     for h in Handshake::ALL {
-        let mut c = StashCase::new(h, "stash-aba", &[]);
+        let mut c = Case::stash(h, "stash-aba", &[]);
         c.ok(r#"store("k", "old");"#);
         crash_holding_lock(&mut c);
         let b = c.start(
@@ -149,7 +149,7 @@ fn late_reclaimer_cannot_steal_the_new_lock() {
 }
 
 /// 在锁内写了一半临时文件时强杀 Node。
-fn crash_holding_lock(c: &mut StashCase) {
+fn crash_holding_lock(c: &mut Case) {
     let (text, is_error) = c.run(
         r#"hook("writeFileSync", (orig, p, buf, o) => { orig(p, buf.subarray(0, 1), o); process.kill(process.pid, "SIGKILL"); });
         store("k", "crashed"); return "unreachable";"#,
@@ -164,7 +164,7 @@ fn crash_holding_lock(c: &mut StashCase) {
 #[test]
 fn contending_reclaimers_never_enter_together() {
     for h in Handshake::ALL {
-        let mut c = StashCase::new(h, "stash-stress", &[]);
+        let mut c = Case::stash(h, "stash-stress", &[]);
         c.ok(r#"store("k", "old");"#);
         crash_holding_lock(&mut c);
         let ids: Vec<i64> = (0..3)
@@ -199,7 +199,7 @@ fn contending_reclaimers_never_enter_together() {
 #[test]
 fn lock_without_owner_is_reclaimed_after_the_setup_window() {
     for h in Handshake::ALL {
-        let mut c = StashCase::new(h, "stash-noowner", &[]);
+        let mut c = Case::stash(h, "stash-noowner", &[]);
         c.ok(r#"store("k", 1);"#);
         let dir = common::path_js(&c.stash_dir());
         let waited = c.json(&format!(
@@ -215,7 +215,7 @@ fn lock_without_owner_is_reclaimed_after_the_setup_window() {
 /// 一直拿不到锁：约 5 秒后报 stash_io_error，旧值完好。
 #[test]
 fn lock_wait_is_bounded_and_keeps_the_old_value() {
-    let mut c = StashCase::new(Handshake::Discover, "stash-locktimeout", &[]);
+    let mut c = Case::stash(Handshake::Discover, "stash-locktimeout", &[]);
     c.ok(r#"store("k", "old");"#);
     let dir = common::path_js(&c.stash_dir());
     let v = c.json(&format!(
@@ -236,7 +236,7 @@ fn lock_wait_is_bounded_and_keeps_the_old_value() {
 fn leftovers_of_killed_processes_are_swept() {
     for h in Handshake::ALL {
         for op in [r#"store("k", 2)"#, r#"store("k", undefined)"#] {
-            let mut c = StashCase::new(h, "stash-sweep", &[]);
+            let mut c = Case::stash(h, "stash-sweep", &[]);
             c.ok(r#"store("k", 1);"#);
             let dir = c.stash_dir();
             for (name, age) in [("old", 400), ("young", 200)] {
