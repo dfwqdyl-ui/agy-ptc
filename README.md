@@ -11,6 +11,14 @@
 - **Two focused tools**
   - `run`: launches a single executable directly via an `argv` array (no shell wrapper; `.cmd`/`.bat` resolved via `PATHEXT`) and merges stdout/stderr in arrival order.
   - `run_code`: executes an async JavaScript function body in a fresh Node.js process with built-in `run(file, args?, opts?)`, `pwsh(script, opts?)`, `bash(script, opts?)`, and the Node.js standard library, enabling `Promise.all` batching and in-process filtering/aggregation.
+- **Subprocess concurrency queue**
+  - `run()`, `pwsh()`, and `bash()` inside one `run_code` call share a FIFO queue: `8` commands run at once by default and the rest wait. Pass lightweight commands straight to `Promise.all` without writing your own pool; change the limit with `AGY_PTC_HELPER_CONCURRENCY`.
+  - A command's `timeoutMs` starts when it launches, not while it is queued. Queue time counts only toward the call's overall `timeout_ms`.
+  - The queue limits how many commands run at once, not how much data a script keeps. Holding many large outputs in variables grows Node.js memory with the number of commands (up to about `32 MiB` captured per command), so extract what you need from each result as it arrives.
+- **Cross-call stash: `store(key, value)` / `load(key)`**
+  - Two synchronous functions available only inside `run_code`. They save large intermediate results as JSON for later `run_code` calls, so only a summary needs to be printed to the model. `store(key, undefined)` deletes a key; `load` returns `undefined` for a missing one. Keys are 1–64 ASCII letters, digits, `.`, `_`, or `-`, must not start with `.`, and are case-sensitive.
+  - Data is visible only within the same MCP session and the same real `cwd` (different spellings of one directory, such as a junction, share it). It is deleted when the session ends; anything left behind by a crash or a locked file is removed by a later startup cleanup once no process owns it and it is older than `24` hours.
+  - Quotas apply to each `cwd` in each session: per-key cap `32 MiB` (UTF-8 bytes of JSON), combined cap `128 MiB`, at most `64` keys. Going over a quota throws an error; nothing is truncated and the old value is kept.
 - **Output budget & automatic spill**
   - Returned text has a default budget of `8,800` UTF-8 bytes (configurable range `512–10,000`). Larger output automatically keeps its head and tail inline and spills the complete raw output to `%TEMP%\agy-ptc\spill\` (single-file hard cap `32 MiB`; stale temp files older than `24` hours are cleaned up on startup).
 - **Windows process-tree & timeout supervision**
@@ -124,7 +132,7 @@ See [plugin/INSTALL.md](plugin/INSTALL.md) for manual installation details and k
 | Multiple commands, JS filtering/aggregation, exit-code branching, separate stderr, or `pwsh()`/`bash()` | `agy-ptc_ptc.run_code` | Pass required absolute `cwd` and async JS body; batch lightweight independent commands with `Promise.all` |
 | Tasks over 170 seconds, daemons/watchers, or interactive commands | Native `run_command` | Avoids the 170-second hard cap and process-tree termination |
 
-All helpers inside `run_code` resolve to `{ code, stdout, stderr, timedOut, truncated }` (non-zero exit codes do not throw; stdout and stderr are separated).
+`run()`, `pwsh()`, and `bash()` resolve to `{ code, stdout, stderr, timedOut, truncated }` (non-zero exit codes do not throw; stdout and stderr are separated).
 
 ### Example 1: Single command with `run`
 
@@ -170,8 +178,8 @@ When output exceeds `max_output_bytes` (default `8,800` bytes), the response pre
 `agy-ptc` applies three layers of protection so failures never block an agent session:
 
 1. **Full host isolation**: plugin binaries, config, and stats stay isolated from native client tooling. Uninstalling or failing to launch `agy-ptc` leaves native `run_command` and file tools unaffected.
-2. **Selective server-side fallback hints**: for unrecoverable PTC/environment/infrastructure faults defined in `FaultKind::suggests_native_fallback()` ([src/output/mod.rs](src/output/mod.rs))—such as missing Node.js, runtime, Job/pipe failures, runtime version mismatch, or missing `pwsh`/Git Bash—the server appends `; fallback: use native run_command`. User script syntax errors and missing user commands (`ENOENT`) do **not** emit misleading fallback hints.
-3. **Agent routing contract**: [plugin/rules/AGENTS.md](plugin/rules/AGENTS.md) instructs agents to immediately fall back to native `run_command` (or native file tools) when PTC is unavailable, reports environment/runtime errors, hits the 170-second or queue timeout, or runs into batch/interactive limits instead of retrying in a loop.
+2. **Selective server-side fallback hints**: for unrecoverable PTC/environment/infrastructure faults defined in `FaultKind::suggests_native_fallback()` ([src/output/mod.rs](src/output/mod.rs))—such as missing Node.js, runtime, Job/pipe failures, runtime version mismatch, or missing `pwsh`/Git Bash—the server appends `; fallback: use native run_command`. User script syntax errors and missing user commands (`ENOENT`) do **not** emit misleading fallback hints. Neither do `store`/`load` errors, because `run_command` cannot restore stashed data.
+3. **Agent routing contract**: [plugin/rules/AGENTS.md](plugin/rules/AGENTS.md) instructs agents to immediately fall back to native `run_command` (or native file tools) when PTC is unavailable, reports environment/runtime errors, hits the 170-second or queue timeout, or runs into batch/interactive limits instead of retrying in a loop. `store`/`load` errors are the exception: agents regenerate the intermediate result or adjust how they use the stash first.
 
 Verified by [tests/fallback_degradation.rs](tests/fallback_degradation.rs).
 
@@ -179,7 +187,7 @@ Verified by [tests/fallback_degradation.rs](tests/fallback_degradation.rs).
 
 - **Trusted local supervisor, not a sandbox**: `agy-ptc` executes with the caller's full OS user permissions; `node:vm` is used only to preserve stack-trace line numbers, not for isolation.
 - **No-shell direct launching**: `run` and `run()` invoke executables directly without a shell wrapper. Note Windows `.cmd`/`.bat` wrappers (`npm`, `pnpm`, `npx`) go through `cmd.exe` (8,191-char command-line limit, no newlines in args, possible `%VAR%` re-expansion).
-- **Privacy-safe local stats by default**: call stats record metadata only (no command args, code bodies, raw errors, or paths). Stats storage stays on a local volume and rejects UNC paths and reparse points (symlinks/junctions).
+- **Privacy-safe local stats by default**: call stats record metadata only (no command args, code bodies, raw errors, paths, or stash keys and values). Data passed to `store()` is itself kept as plain JSON under `%TEMP%\agy-ptc\stash\`. Stats storage stays on a local volume and rejects UNC paths and reparse points (symlinks/junctions).
 - **Handle isolation & Job Object semantics**: each call runs in a Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK`. Processes still inside the Job are terminated on error, per-command timeout (`unclean`), whole-call timeout, or host cancellation; on clean completion the Job is released (`release_clean`) while intentionally detached breakaway processes can outlive the call, and pipe draining remains bounded.
 
 See [SECURITY.md](SECURITY.md) for the full security policy and vulnerability reporting process.
@@ -200,7 +208,12 @@ agy-ptc stats [--days <1..=3650> | --all] [--defects] [--limit <1..=10000>] [--b
 ```
 
 - **Window & filtering**: defaults to the last `7` UTC days (`[today_utc - (N - 1)d 00:00:00Z, now]`); `--all` reads all retained records (mutually exclusive with `--days`); `--limit` (default `50`) caps hotspots, defect entries, and `--json` `defects`.
-- **Views & output**: prints a four-section summary by default (overview, 6-category attribution funnel, hotspots & allowlisted `run` commands, recent defect excerpts); `--defects` expands suspect plugin/environment defects and auxiliary anomaly flags (newest `ts` first, reverse file order on ties); `--by-version` compares metrics across builds; `--json` emits `schema_version: 1` JSON.
+- **Views & output**: prints a four-section summary by default (overview, 6-category attribution funnel, hotspots & allowlisted `run` commands, recent defect excerpts); `--defects` expands suspect plugin/environment defects and auxiliary anomaly flags (newest `ts` first, reverse file order on ties); the default excerpt omits `ok` records whose only anomaly is the `unclean` flag and prints just their count, while `--defects` lists them tagged `[ok_unclean]`; `--by-version` compares metrics across builds; `--json` emits `schema_version: 1` JSON, whose `defects` array does not filter these records.
+- **Script error breakdown**: error hotspots split `user_runtime_error` by `error_subcode`: `module_not_found`, `fs_error`, `syntax_error`, `type_error`, `reference_error`, `range_error`, `thrown_error`, or `other`. Only the category is recorded, never the error text; older records without the field are counted separately.
+- **Queueing, stash, and spill sources** (fields under `summary` in `--json`; the text report shows them only when there is data):
+  - `helpers`: `queued_calls` (calls in which a command had to queue), `queued_helpers_total` (commands that queued), and `peak_concurrency_max` (peak command concurrency); `concurrency_samples` is the number of calls that reported these values.
+  - `stash`: successful `writes`, `reads`, `hits`, and `deletes`, plus `hit_rate`.
+  - `output_flags.spill_sources`: spilled calls split into five sources that add up to `spilled`. `run` is the `run` tool; `zero_helper` is `run_code` that launched no command; `single_pass` is one command whose output was returned almost unchanged; `multi_pass` is several commands whose output was concatenated almost in full; everything else is `other`.
 - **Exit codes**: `0` success (including missing dir or 0 valid records); `1` unreadable dir/file or local path security check failure; `2` invalid, out-of-range, duplicate, or conflicting arguments.
 - **Storage, `90 days` retention & privacy**: records are appended to UTC monthly JSONL files at `%LOCALAPPDATA%\agy-ptc\stats\calls-YYYY-MM.jsonl`. Months whose last day is more than `90 days` before the current UTC date are automatically deleted on MCP startup and on the first write after a UTC day rollover. Default mode stores **zero raw caller content**. Enabling `AGY_PTC_STATS_CAPTURE_CONTEXT` captures truncated debug context on non-`ok` or auxiliary-anomaly calls (which may contain sensitive arguments, paths, or error output); even historical debug context is hidden unless `--show-context` is explicitly passed.
 

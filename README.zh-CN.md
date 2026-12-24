@@ -11,6 +11,14 @@
 - **两个聚焦工具**
   - `run`：以 `argv` 数组直启单条命令（无 shell 包装，支持通过 `PATHEXT` 解析 `.cmd`/`.bat`），减少冷启 shell 开销，stdout/stderr 按到达顺序合并返回。
   - `run_code`：在全新 Node.js 进程中执行异步 JavaScript 代码体，内置 `run(file, args?, opts?)`、`pwsh(script, opts?)`、`bash(script, opts?)` 及 Node 标准库；支持 `Promise.all` 并发执行多条命令并在程序内过滤、聚合结果。
+- **子进程并发队列**
+  - 同一次 `run_code` 里的 `run()`、`pwsh()`、`bash()` 共用一个先进先出队列，默认同时运行 `8` 条，其余排队。轻量命令可以直接 `Promise.all`，不必手写并发池；上限用环境变量 `AGY_PTC_HELPER_CONCURRENCY` 调整。
+  - 单条命令的 `timeoutMs` 从命令启动后起算，不含排队；排队时间只计入整次调用的 `timeout_ms`。
+  - 队列只管同时运行几条，不管脚本留下多少数据：把大量大输出都存在变量里，Node 内存会随条数增长（每条最多采集约 `32 MiB`）。命令很多时应逐条提取所需内容。
+- **跨调用暂存：`store(key, value)` / `load(key)`**
+  - 两个同步函数，只在 `run_code` 内可用：把较大的中间结果存成 JSON，供后面的 `run_code` 读取，只向模型打印摘要。`store(key, undefined)` 删除该键；键不存在时 `load` 返回 `undefined`。键名为 1–64 个 ASCII 字母、数字、`.`、`_`、`-`，不能以 `.` 开头，区分大小写。
+  - 只在同一 MCP 会话、同一真实 `cwd` 内有效（经 junction 等不同写法指向同一目录时算同一个）。会话结束时删除这份数据；进程崩溃或文件被占用而没删掉的，由之后的启动清理处理（无进程持有且超过 `24 小时`）。
+  - 每个会话的每个 `cwd` 各有一份配额：单键上限 `32 MiB`（按 JSON 的 UTF-8 字节计），合计上限 `128 MiB`，最多 `64` 个键。超出时报错，不截断，旧值不变。
 - **输出预算与自动落盘**
   - 返回体默认预算 `8,800` UTF-8 字节（可调范围 `512–10,000`），超出时保留开头与结尾，并将完整原始输出落盘至 `%TEMP%\agy-ptc\spill\`（单文件硬上限 `32 MiB`，启动时自动清理超过 `24 小时` 的过期临时文件）。
 - **Windows 进程树与取消监管**
@@ -124,7 +132,7 @@ pwsh -File uninstall.ps1 -PurgeData
 | 多条命令、JS 过滤/汇总、按退出码分支、独立读 stderr 或 `pwsh()`/`bash()` | `agy-ptc_ptc.run_code` | 传必填绝对路径 `cwd` 与异步 JS 函数体，轻量独立命令可 `Promise.all` 并发 |
 | 超过 170 秒的重任务、常驻服务、交互命令 | 原生 `run_command` | 避免触发 170 秒硬超时与进程树回收 |
 
-`run_code` 内置全局辅助函数返回值统一为 `{ code, stdout, stderr, timedOut, truncated }`（非零退出码不抛异常，stdout 与 stderr 独立返回）。
+`run()`、`pwsh()`、`bash()` 的返回值统一为 `{ code, stdout, stderr, timedOut, truncated }`（非零退出码不抛异常，stdout 与 stderr 独立返回）。
 
 ### 示例 1：`run` 单命令直启
 
@@ -170,8 +178,8 @@ pwsh -File uninstall.ps1 -PurgeData
 `agy-ptc` 通过三层保障确保异常不会阻断会话：
 
 1. **与原生工具链完全隔离**：插件二进制、配置与统计独立存放；卸载或启动失败不影响原生 `run_command` 与文件工具。
-2. **服务端精准回退指引**：对于 [src/output/mod.rs](src/output/mod.rs) 中 `FaultKind::suggests_native_fallback()` 标记的不可恢复 PTC/环境/运行时基础设施故障（如缺失 Node/Runtime/Job/Pipe/`pwsh`/Git Bash、运行时版本不匹配等），返回结果自动附加 `; fallback: use native run_command`；用户脚本语法错误或命令不存在（`ENOENT`）不会误报降级。
-3. **Agent 路由规则兜底**：随插件分发的 [plugin/rules/AGENTS.md](plugin/rules/AGENTS.md) 明确指示 Agent 在 PTC 不可用、环境报错、触发 170 秒/队列超时或批处理/交互受限时立即回退原生工具，避免死循环重试。
+2. **服务端精准回退指引**：对于 [src/output/mod.rs](src/output/mod.rs) 中 `FaultKind::suggests_native_fallback()` 标记的不可恢复 PTC/环境/运行时基础设施故障（如缺失 Node/Runtime/Job/Pipe/`pwsh`/Git Bash、运行时版本不匹配等），返回结果自动附加 `; fallback: use native run_command`；用户脚本语法错误或命令不存在（`ENOENT`）不会误报降级；`store`/`load` 出错也不附加该提示，因为 `run_command` 恢复不了暂存数据。
+3. **Agent 路由规则兜底**：随插件分发的 [plugin/rules/AGENTS.md](plugin/rules/AGENTS.md) 明确指示 Agent 在 PTC 不可用、环境报错、触发 170 秒/队列超时或批处理/交互受限时立即回退原生工具，避免死循环重试。`store`/`load` 出错是例外：先重新生成中间结果或调整用法。
 
 以上行为由集成测试 [tests/fallback_degradation.rs](tests/fallback_degradation.rs) 覆盖验证。
 
@@ -179,7 +187,7 @@ pwsh -File uninstall.ps1 -PurgeData
 
 - **本地受信任代理执行器，非多租户沙箱**：代码以调用方 OS 用户权限运行；`node:vm` 仅用于保留报错行号，不构成安全隔离。
 - **无 shell 直启防注入**：`run` 与 `run()` 直接启动可执行文件。Windows 下 `.cmd`/`.bat` 包装（如 `npm`/`pnpm`/`npx`）仍经 `cmd.exe` 解析（8,191 字符限制、参数不可含换行、可能发生 `%VAR%` 二次展开）。
-- **默认零原文隐私模式**：统计默认仅记录元数据，不落盘命令参数、代码正文、报错原文或路径；统计目录严格限制本机卷并拒绝 UNC 与重解析点（符号链接/junction）。
+- **默认零原文隐私模式**：统计默认仅记录元数据，不落盘命令参数、代码正文、报错原文、路径，也不记录暂存的键名和内容；`store()` 的数据本身以 JSON 明文存放在 `%TEMP%\agy-ptc\stash\`；统计目录严格限制本机卷并拒绝 UNC 与重解析点（符号链接/junction）。
 - **句柄隔离与 Job Object**：每个调用运行在 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK` 约束下；在报错、单步超时（`unclean`）、整段超时或宿主取消时终止留在 Job 内的进程树；正常干净完成时放行 Job（`release_clean`），显式 breakaway 脱离的守护进程可存活但管道排空限时有界不会挂起调用方。
 
 完整安全策略与漏洞报告渠道见 [SECURITY.md](SECURITY.md)。
@@ -200,7 +208,12 @@ agy-ptc stats [--days <1..=3650> | --all] [--defects] [--limit <1..=10000>] [--b
 ```
 
 - **窗口与筛选**：默认统计最近 `7` 天（按 UTC 日历日起点 `[today_utc - (N - 1)d 00:00:00Z, now]`）；`--all` 读取全部留存记录（与 `--days` 互斥）；`--limit`（默认 `50`）限制热点、缺陷明细与 `--json` 中 `defects` 数量。
-- **视图与输出**：默认输出四段汇总报表（效果总览、6 类归因漏斗、高频错误热点与 `run` 白名单命令、近期缺陷摘录）；`--defects` 展开疑似插件/环境问题与辅助异常明细（按 `ts` 倒序，同秒按文件出现顺序倒序）；`--by-version` 按构建版本对比指标；`--json` 输出固定顶层结构的 `schema_version: 1` JSON。
+- **视图与输出**：默认输出四段汇总报表（效果总览、6 类归因漏斗、高频错误热点与 `run` 白名单命令、近期缺陷摘录）；`--defects` 展开疑似插件/环境问题与辅助异常明细（按 `ts` 倒序，同秒按文件出现顺序倒序）；默认摘录不列出仅带 `unclean` 标志的 `ok` 记录，只在末尾给出条数，`--defects` 会列出并标注 `[ok_unclean]`；`--by-version` 按构建版本对比指标；`--json` 输出固定顶层结构的 `schema_version: 1` JSON，其中 `defects` 不过滤这类记录。
+- **脚本错误细分**：错误热点把 `user_runtime_error` 再按 `error_subcode` 分开计数，取值为 `module_not_found`、`fs_error`、`syntax_error`、`type_error`、`reference_error`、`range_error`、`thrown_error`、`other`。只记录类别，不记录报错原文；旧记录没有这个字段，单独成一项。
+- **排队、暂存与落盘来源**（以下为 `--json` 中 `summary` 下的字段；文本报表仅在有对应数据时显示）：
+  - `helpers`：`queued_calls`（有命令排队的调用数）、`queued_helpers_total`（排过队的命令总数）、`peak_concurrency_max`（命令并发峰值）；`concurrency_samples` 是上报了这些数据的调用数。
+  - `stash`：成功的写入、读取、命中、删除次数（`writes`、`reads`、`hits`、`deletes`）与命中率 `hit_rate`。
+  - `output_flags.spill_sources`：触发落盘的调用按来源分为五类，合计等于 `spilled`。`run` 是 `run` 工具；`zero_helper` 是没启动任何命令的 `run_code`；`single_pass` 是只有一条命令且输出基本原样返回；`multi_pass` 是多条命令且输出基本全量拼接；其余归 `other`。
 - **退出码**：`0` 正常输出（含目录不存在或 0 有效记录）；`1` 统计目录或匹配月文件不可读/触发本机路径安全拦截；`2` 参数非法、越界、重复或冲突。
 - **本地存储、90 天清理与隐私**：调用记录按 UTC 月度文件写入 `%LOCALAPPDATA%\agy-ptc\stats\calls-YYYY-MM.jsonl`。当某月最后一天距离当前 UTC 日期超过 `90 天` 时，MCP 服务端在启动及跨 UTC 日期首次写入时自动清理过期月文件。默认模式**零调用方原文落盘**；显式开启 `AGY_PTC_STATS_CAPTURE_CONTEXT` 后，非 `ok` 或带辅助异常标志的调用会记录截断后的异常上下文摘要（此时可能包含命令参数、路径或报错中打印的敏感信息，不再承诺零敏感内容），且默认不回显历史调试上下文，仅在显式传入 `--show-context` 时展示。
 

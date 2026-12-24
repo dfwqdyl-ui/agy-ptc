@@ -174,6 +174,23 @@ fn routing_rules_fit_30_lines_and_cover_four_routes() {
     );
 }
 
+/// 路由规则：`run_code` 条目说明命令自动排队和 store/load 暂存；暂存出错是回退原生工具的例外。
+#[test]
+fn routing_rules_cover_queue_and_stash() {
+    let p = plugin_dir().join("rules").join("AGENTS.md");
+    let text = std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+    let run_code_item: String =
+        text.lines().skip_while(|l| !l.starts_with("4. ")).take_while(|l| !l.is_empty()).collect::<Vec<_>>().join("\n");
+    for needle in ["排队", "并发池", "store(", "load(", "undefined", "摘要"] {
+        assert!(run_code_item.contains(needle), "第 4 条没有提到 {needle}：{run_code_item}");
+    }
+    let fallback = text.lines().find(|l| l.starts_with("- 异常降级")).unwrap_or("");
+    let exception = fallback.split_once("例外").map_or("", |(_, rest)| rest);
+    for needle in ["`store`/`load`", "损坏", "配额", "重新生成"] {
+        assert!(exception.contains(needle), "异常降级条目的暂存例外没有提到 {needle}：{fallback}");
+    }
+}
+
 /// 插件目录内有安装说明，写明安装位置并提醒旧的同名插件。
 #[test]
 fn install_notes_mention_location_and_name_clash() {
@@ -328,6 +345,17 @@ fn run_code_description_has_example_and_all_caveats() {
         }
         assert!(!d.contains("const r = await run('git'"), "{name} 描述不应保留单命令透传旧示例：{d}");
         assert!(d.len() <= 2000, "{name} 描述 {} 字节，太长", d.len());
+    }
+}
+
+/// run_code 的描述：多条命令自动排队，以及同步 store/load 的用途、作用域、未命中与删除方式。
+#[test]
+fn run_code_description_covers_queue_and_stash() {
+    for (name, d) in descriptions().into_iter().filter(|(n, _)| n == "run_code") {
+        for needle in ["queue", "`store(key, val)`", "`load(key)`", "Sync", "JSON", "MCP session and cwd", "undefined"]
+        {
+            assert!(d.contains(needle), "{name} 描述缺少 {needle:?}：{d}");
+        }
     }
 }
 

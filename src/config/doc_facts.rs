@@ -106,9 +106,41 @@ pub fn assert_labeled_number(doc_file: &str, constant: &str, label: &str, num: &
     );
 }
 
+/// 取出首行含 `anchor` 的顶层列表项（`- ` 开头的一行，加上其后缩进的各行）；没有或不止一个时返回错误。
+/// 用于只在某一小节里核对数字，免得命中文档别处的同一个数字。
+pub fn list_section<'a>(doc: &'a str, anchor: &str) -> Result<&'a str, String> {
+    let mut found = Vec::new();
+    let mut current: Option<(usize, bool)> = None;
+    let mut pos = 0;
+    // 末尾补一个空行，让最后一项也能收尾
+    for line in doc.split_inclusive('\n').chain([""]) {
+        if !line.starts_with(' ') {
+            if let Some((start, true)) = current {
+                found.push(&doc[start..pos]);
+            }
+            current = line.starts_with("- ").then(|| (pos, line.contains(anchor)));
+        }
+        pos += line.len();
+    }
+    match found[..] {
+        [section] => Ok(section),
+        _ => Err(format!("首行含「{anchor}」的列表项应恰好有一个，实际 {} 个", found.len())),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::has_labeled_number;
+    use super::{has_labeled_number, list_section};
+
+    #[test]
+    fn list_section_takes_one_item_with_its_nested_lines() {
+        let doc = "- a\n  - x 32\n- b store(\n  - y 64\n\ntext store(\n- c\n";
+        assert_eq!(list_section(doc, "store("), Ok("- b store(\n  - y 64\n"));
+        assert_eq!(list_section(doc, "c"), Ok("- c\n"));
+        // 缩进行里的锚点不算；没有或有多个时报错，不能悄悄通过
+        assert!(list_section(doc, "y").is_err());
+        assert!(list_section("- b store(\n- c store(", "store(").is_err());
+    }
 
     #[test]
     fn labeled_number_matches_readme_and_agents_phrasing() {

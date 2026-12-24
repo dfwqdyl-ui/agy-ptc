@@ -1,6 +1,6 @@
 //! 文档与常量一致性守卫：README 里的硬上限、清理阈值、并发数字，正式变量表，以及代码读取的变量都已登记。
 
-use super::doc_facts::{assert_number, read};
+use super::doc_facts::{assert_labeled_number, assert_number, has_labeled_number, has_number, list_section, read};
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -32,7 +32,7 @@ fn assert_env_row(var: &str, (cap_name, cap): (&str, usize), (default_name, defa
         let cells: Vec<&str> = row.split('|').map(str::trim).collect();
         for (cell, name, value) in [(cells[2], cap_name, cap), (cells[3], default_name, default)] {
             assert!(
-                doc_facts::has_number(cell, &value.to_string(), ""),
+                has_number(cell, &value.to_string(), ""),
                 "{doc} 的 {var} 表格行里找不到 {value}（常量 {name}，在 src/config.rs）：{row}"
             );
         }
@@ -56,6 +56,74 @@ fn readme_helper_concurrency_row_matches_constants() {
         ("config::HELPER_CONCURRENCY_CAP", HELPER_CONCURRENCY_CAP),
         ("config::DEFAULT_HELPER_CONCURRENCY", DEFAULT_HELPER_CONCURRENCY),
     );
+}
+
+/// 路由规则整份进模型上下文，不超过 30 行；里面的默认命令并发数与常量一致。
+#[test]
+fn routing_rules_fit_30_lines_and_match_helper_concurrency() {
+    const RULES: &str = "plugin/rules/AGENTS.md";
+    let lines = read(RULES).lines().count();
+    assert!(lines <= 30, "{RULES} 有 {lines} 行，超过 30 行");
+    assert_labeled_number(
+        RULES,
+        "config::DEFAULT_HELPER_CONCURRENCY (src/config.rs)",
+        "默认同时运行",
+        &DEFAULT_HELPER_CONCURRENCY.to_string(),
+        "条",
+    );
+}
+
+/// 暂存小节标题的写法；隐私说明等处也提到 `store()`，不能只用 `store(` 定位。
+const STASH_ANCHOR: &str = "`store(key, value)`";
+
+/// 双语 README 里 store/load 暂存小节的（文件, [单键, 合计, 键数] 三处写法的（标签, 单位））。
+const STASH_DOCS: [(&str, [(&str, &str); 3]); 2] = [
+    ("README.md", [("per-key cap", "MiB"), ("combined cap", "MiB"), ("at most", "keys")]),
+    ("README.zh-CN.md", [("单键上限", "MiB"), ("合计上限", "MiB"), ("最多", "个键")]),
+];
+
+/// 只在标题含 `STASH_ANCHOR` 的那一节里核对三个暂存配额；全文查会命中前面落盘文件的 `32 MiB`。
+fn check_stash_quotas(doc: &str, labels: &[(&str, &str); 3]) -> Result<(), String> {
+    let section = list_section(doc, STASH_ANCHOR)?;
+    let quotas = [
+        ("STASH_KEY_CAP", STASH_KEY_CAP >> 20),
+        ("STASH_DIR_CAP", STASH_DIR_CAP >> 20),
+        ("STASH_MAX_KEYS", STASH_MAX_KEYS),
+    ];
+    for ((name, value), (label, unit)) in quotas.into_iter().zip(labels) {
+        if !has_labeled_number(section, label, &value.to_string(), unit) {
+            return Err(format!("暂存小节里找不到「{label} {value} {unit}」（常量 config::{name}）"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn readme_stash_quotas_match_constants() {
+    for (doc, labels) in &STASH_DOCS {
+        check_stash_quotas(&read(doc), labels).unwrap_or_else(|e| panic!("{doc}：{e}"));
+    }
+}
+
+/// 反向证明：在真实 README 上只改错暂存小节的数字、写反两个上限或删掉小节，守卫都要报错，
+/// 哪怕全文别处（落盘文件上限）仍有正确的 `32 MiB`。
+#[test]
+fn stash_quota_guard_rejects_wrong_numbers() {
+    for (doc, labels) in &STASH_DOCS {
+        let text = read(doc);
+        let section = list_section(&text, STASH_ANCHOR).unwrap();
+        for (from, to) in [("32", "16"), ("128", "256"), ("64", "63")] {
+            assert!(section.contains(from), "{doc} 的暂存小节里没有 {from}，反向用例失效了");
+            let broken = text.replace(section, &section.replace(from, to));
+            assert!(check_stash_quotas(&broken, labels).is_err(), "{doc}：{from} 改成 {to} 后守卫没有报错");
+            if from == "32" {
+                assert!(has_number(&broken, "32", "MiB"), "{doc} 里应还有落盘文件的 32 MiB，否则证明不了没被它骗过");
+            }
+        }
+        let swapped = section.replace("128", "@").replace("32", "128").replace('@', "32");
+        assert!(check_stash_quotas(&text.replace(section, &swapped), labels).is_err(), "{doc}：两个上限写反没有报错");
+        assert!(check_stash_quotas(&text.replace(section, ""), labels).is_err(), "{doc}：删掉小节没有报错");
+    }
 }
 
 /// `src/config.rs` 里登记的变量：(常量名, 变量名)。直接解析源码里的 `pub const X: &str = "AGY_PTC_…";`，不另抄清单。

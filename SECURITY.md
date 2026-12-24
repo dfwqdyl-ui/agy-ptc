@@ -42,19 +42,30 @@ implementation:
    - `cwd` accepts any existing absolute path (including UNC paths or symlinks).
    - Temporary spill files default to `%TEMP%\agy-ptc` (overrideable via `AGY_PTC_TEST_TEMP_DIR` in
      tests), assuming `%TEMP%` is a per-user private directory.
+   - `store()` data lives under the same assumption in `%TEMP%\agy-ptc\stash\`, in one directory per MCP
+     process instance and, below it, one per hash of the real `cwd`. This only keeps sessions and
+     working directories from mixing; it is not access control, and any process running as the same
+     user can read the files.
+     On exit the server first shuts down its runtime (waiting at most 3 seconds for in-flight calls),
+     then deletes its own session directory on a best-effort basis. While running it holds
+     `.owner.lock` open exclusively, so the startup cleanup of another instance never deletes a live
+     session; it removes only sessions that nobody owns and that are older than 24 hours.
    - Local stats storage (`%LOCALAPPDATA%\agy-ptc\stats`, or custom `AGY_PTC_STATS_DIR`) is enforced
      by `src/stats/path.rs` to stay on a local non-remote drive and strictly rejects UNC paths and
      reparse points (symlinks/junctions) along the checked directory chain.
 6. **Privacy boundary for local stats**:
    By default, call statistics record metadata only and never persist caller command arguments,
-   source code, paths, or raw output. Enabling `AGY_PTC_STATS_CAPTURE_CONTEXT` is an explicit
+   source code, paths, raw output, or `store()`/`load()` key names and values (only operation counts).
+   The stash itself stores values as plain JSON in the per-user `%TEMP%` by design, with key names
+   hex-encoded (not encrypted) in file names. Enabling `AGY_PTC_STATS_CAPTURE_CONTEXT` is an explicit
    opt-in debug mode that captures `cwd_name`, `error_head`, and `input_preview` for non-`ok` or
    auxiliary-anomaly calls (capped within the 4096-byte JSONL line limit), which may contain
-   sensitive data from command arguments, file paths, or error snippets.
+   sensitive data from command arguments, script text (including stash keys and values written in it),
+   file paths, or error snippets.
 
 ---
 
 ## 简要中文说明
 
 如发现未修复的安全漏洞，请勿提交公开 Issue，请通过 [GitHub Private Vulnerability Reporting](https://github.com/dfwqdyl-ui/agy-ptc/security/advisories/new) 私密报告。
-`agy-ptc` 定位为面向受信任本地代理的执行监管进程，而非多租户隔离沙箱（`node:vm` 仅用于行号映射；`cwd` 放行绝对路径、`%TEMP%` 假定为每用户私有目录、默认统计零原文落盘；开启 `AGY_PTC_STATS_CAPTURE_CONTEXT` 属显式调试模式）。
+`agy-ptc` 定位为面向受信任本地代理的执行监管进程，而非多租户隔离沙箱（`node:vm` 仅用于行号映射；`cwd` 放行绝对路径、`%TEMP%` 假定为每用户私有目录、默认统计字段零原文落盘，也不含暂存的键名与值；`store()` 的正文按设计以 JSON 明文保存在每用户私有的 `%TEMP%\agy-ptc\stash\`，会话退出时尽力清理；显式开启 `AGY_PTC_STATS_CAPTURE_CONTEXT` 调试模式后仍可能采样脚本文本）。

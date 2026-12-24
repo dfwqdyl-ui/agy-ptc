@@ -7,31 +7,38 @@ use std::sync::Arc;
 use rmcp::model::{JsonObject, Tool};
 use serde_json::{Value, json};
 
+use crate::config;
 use crate::output;
 use crate::supervisor::{Request, Task};
 
 pub const RUN_CODE: &str = "run_code";
 pub const RUN: &str = "run";
 
-const RUN_CODE_DESC: &str = "Run a JavaScript (not TypeScript) async function body in a fresh Node.js process. \
-For one command needing no JS filtering or branching, prefer `run`. \
-Use native command flags to narrow output (e.g. rg -l/-c, git diff --stat); output over the budget keeps its head \
-and tail inline (trailing summaries and errors survive) plus the full output path, so skip shell pipes like \
-Select-Object, head or tail added only to fit budget. \
-You can `await` directly. Only console.* output and the `return` value come back (strings as-is, other values as \
-one-line JSON). Print command output with console.log (cleans ANSI and \\r progress lines, unlike `return`) or \
-return a string; never put stdout/stderr in a returned object (line breaks become \\n and the spilled file is one \
-unreadable line). \
+/// `run_code` 的描述：里面的命令并发数取自 `DEFAULT_HELPER_CONCURRENCY`（写默认值，不读环境变量，描述不随环境变）。
+fn run_code_desc() -> String {
+    format!(
+        "Run a JavaScript (not TypeScript) async function body in a new Node process. \
+For one command without JS filtering or branching, prefer `run`. \
+Narrow output with native command flags (rg -l/-c, git diff --stat); over-budget output keeps head and tail \
+(trailing summaries/errors survive) plus the full output path, so no Select-Object/head/tail pipes just to fit. \
+`await` works. Only console.* output and the `return` value come back (strings as-is, others as \
+one-line JSON). Print output with console.log (cleans ANSI and \\r progress, unlike `return`) or \
+return a string; never put stdout/stderr in a returned object (one unreadable line with literal \\n, even spilled). \
 Example: `const [s, t] = await Promise.all([run('git', ['status', '--short']), run('rg', ['-c', 'TODO', 'src'])]); if (s.code !== 0 || s.truncated) throw new Error(s.stderr || 'status failed/truncated'); console.log(s.stdout.trim() || 'clean'); if (t.stdout) console.log(t.stdout.trim());`. \
-Globals: `run(file, args?, opts?)` starts a program via argv (no shell; .cmd/.bat use PATHEXT, no line breaks in \
-args, 8191-char limit, %VAR% may re-expand); `pwsh(script, opts?)` runs a PowerShell 7 script (no leading \
-`param()` or `using`); `bash(script, opts?)` runs Git Bash. \
-All resolve to { code, stdout, stderr, timedOut, truncated } (non-zero exits do not throw; stderr is separate, so \
-2>$null is unneeded); opts is { cwd?, env?, timeoutMs? } (timeoutMs kills only that command's process tree; set it \
-on hang-prone commands and check timedOut, and log milestones with console.log in slow multi-step scripts for \
-timeout recovery). `require` and dynamic `import()` load Node builtins and cwd modules. \
-Use Promise.all for lightweight independent commands; batch heavy builds/tests. \
-Use run() only for commands that finish; commands not awaited are killed on exit; do not spawn with `detached`.";
+Globals: `run(file, args?, opts?)` launches via argv (no shell; .cmd/.bat use PATHEXT, no line breaks in \
+args, 8191-char limit, %VAR% may re-expand); `pwsh(script, opts?)` is PowerShell 7 (no leading \
+`param()`/`using`); `bash(script, opts?)` is Git Bash. \
+All resolve to {{ code, stdout, stderr, timedOut, truncated }} (non-zero exits don't throw; stderr is separate: no \
+2>$null); opts: {{ cwd?, env?, timeoutMs? }} (timeoutMs kills only that command's tree; set it if hang-prone, check \
+timedOut). Log milestones in slow scripts for timeout recovery. \
+`require` and `import()` load Node builtins and cwd modules. \
+Promise.all lightweight independent commands: by default {} run at once, the rest queue; batch heavy builds/tests. \
+Sync `store(key, val)` / `load(key)` keep JSON across calls in one MCP session and cwd (undefined deletes; a \
+miss loads undefined): store big data, print a summary. \
+Use run() only for commands that finish; those not awaited are killed on exit; never spawn `detached`.",
+        config::DEFAULT_HELPER_CONCURRENCY
+    )
+}
 
 /// `run` 的描述：里面的秒数取自 `timeout_ms` 的上限 `TIMEOUT_MS`。
 fn run_desc() -> String {
@@ -79,7 +86,7 @@ fn run_schema(run_code: &JsonObject) -> Arc<JsonObject> {
 fn run_code_tool() -> Tool {
     Tool::new(
         RUN_CODE,
-        RUN_CODE_DESC,
+        run_code_desc(),
         schema(json!({
             "type": "object",
             "properties": {
@@ -232,7 +239,25 @@ fn parse_env(v: Option<&Value>) -> Result<Vec<(String, Option<String>)>, String>
 
 #[cfg(test)]
 mod tests {
-    use crate::config::doc_facts::{assert_labeled_number, assert_number};
+    use crate::config::DEFAULT_HELPER_CONCURRENCY;
+    use crate::config::doc_facts::{assert_labeled_number, assert_number, has_labeled_number};
+
+    /// 两个工具的描述都进模型上下文，长度有上限；`run_code` 描述里的命令并发数与 `DEFAULT_HELPER_CONCURRENCY` 一致。
+    #[test]
+    fn descriptions_fit_and_state_helper_concurrency() {
+        let desc = |name: &str| {
+            let tool = super::list().into_iter().find(|t| t.name == name).unwrap();
+            tool.description.unwrap().into_owned()
+        };
+        let (run_code, run) = (desc(super::RUN_CODE), desc(super::RUN));
+        for (name, d, max) in [("run_code", &run_code, 2000), ("run", &run, 1200)] {
+            assert!(d.len() <= max, "{name} 描述 {} 字节，超过 {max}", d.len());
+        }
+        assert!(
+            has_labeled_number(&run_code, "by default", &DEFAULT_HELPER_CONCURRENCY.to_string(), "run at once"),
+            "run_code 描述里的默认并发数应取自 config::DEFAULT_HELPER_CONCURRENCY：{run_code}"
+        );
+    }
 
     /// README 和面向模型的 `plugin/rules/AGENTS.md` 里写的默认超时、硬上限必须与 `TIMEOUT_MS` 语义配对一致。
     #[test]
