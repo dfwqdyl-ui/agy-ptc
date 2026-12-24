@@ -1049,6 +1049,10 @@ fn user_runtime_error_subcodes_are_classified_by_error_identity() {
     ] {
         add("other", &sys(props));
     }
+    // 错误码类先于构造器类
+    add("fs_error", "throw Object.assign(new TypeError('x'), { code: 'ENOENT', syscall: 'open', path: 'p' });");
+    add("fs_error", "throw Object.assign(new RangeError('x'), { code: 'ERR_FS_FILE_TOO_LARGE' });");
+    add("module_not_found", "throw Object.assign(new SyntaxError('x'), { code: 'MODULE_NOT_FOUND' });");
     // 主码优先：不是 user_runtime_error 的一律没有子码
     for code in [
         "if (".to_string(),
