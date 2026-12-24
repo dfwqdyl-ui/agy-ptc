@@ -51,14 +51,26 @@ impl Fixture {
 
     /// 程序：写 pid 文件，Promise.all 启动 `n` 个大输出命令（三种内容轮换），返回每条结果的摘要；
     /// `echo` 为真时再把第一条命令的 32 MiB stdout 打到 console（让监管进程也吃到大输出）。
+    /// 全部结果留到最后才取摘要。
     fn program(&self, name: &str, n: usize, echo: bool) -> String {
+        let tail = format!("const sum = rs.map(brief);\nif ({echo}) process.stdout.write(rs[0].stdout);");
+        self.program_with(name, n, "", &tail)
+    }
+
+    /// 同上，但每条命令一结束就只留摘要，不留存输出内容。
+    fn program_summary_only(&self, name: &str, n: usize) -> String {
+        self.program_with(name, n, ".then((r) => brief(r, i))", "const sum = rs;")
+    }
+
+    /// `each` 接在每条 run() 之后；`tail` 由全部结果 `rs` 得出摘要 `sum`。
+    fn program_with(&self, name: &str, n: usize, each: &str, tail: &str) -> String {
         format!(
             r#"require("fs").writeFileSync({pid}, String(process.pid));
             const kinds = ["ascii", "cn", "gbk"];
             const t0 = Date.now();
-            const rs = await Promise.all(Array.from({{ length: {n} }}, (_, i) => run(process.execPath, [{generator}, "33", kinds[i % 3]])));
-            const sum = rs.map((r, i) => [kinds[i % 3], r.code, r.timedOut, r.truncated, r.stdout.length, r.stderr.length, r.stdout.includes("�")]);
-            if ({echo}) process.stdout.write(rs[0].stdout);
+            const brief = (r, i) => [kinds[i % 3], r.code, r.timedOut, r.truncated, r.stdout.length, r.stderr.length, r.stdout.includes("�")];
+            const rs = await Promise.all(Array.from({{ length: {n} }}, (_, i) => run(process.execPath, [{generator}, "33", kinds[i % 3]]){each}));
+            {tail}
             return {{ ms: Date.now() - t0, sum, rssMB: Math.round(process.resourceUsage().maxRSS / 1024), heapMB: Math.round(process.memoryUsage().heapUsed / 1048576) }};"#,
             pid = path_js(&self.dir.join(format!("{name}.pid"))),
             generator = path_js(&self.generator),
@@ -227,24 +239,29 @@ fn concurrent_calls_each_with_promise_all_big_outputs() {
     }
 }
 
-/// 同一程序里并发命令的总采集量没有上限：Promise.all 64 个 33 MiB 输出时 Node 峰值工作集约 2.4–2.8 GB（视内容而定）
-/// （N=128 约 4.8 GB），随 N 线性增长，直到物理内存耗尽。期望有一个总量上限（这里按 1 GiB 断言）。
+/// 执行中的采集缓冲有界：Promise.all 64 个 33 MiB 输出、每条结束就只留摘要时，Node 峰值工作集低于 1 GiB。
+///
+/// 守的是运行时自己占的内存：并发上限（默认 8 条）加在途命令共享的 128 MiB 采集总额度，命令结束即归还。
+/// 不守脚本自己留存的结果：把大输出都留在变量里时，内存随条数增长，每条最多约 32 MiB（64 条实测约 2 GB）。
 #[test]
 fn aggregate_capture_memory_is_bounded() {
     let _g = HEAVY.lock().unwrap_or_else(|e| e.into_inner());
     const N: usize = 64;
     let fx = Fixture::new("accept-conc-agg");
     let _rm = common::TempRoot(fx.dir.clone());
+    let stats_dir = fx.dir.join("stats");
     let mut c = Client::connect_with(
         Handshake::Discover,
-        Spawn::default().env("AGY_PTC_TEST_TEMP_DIR", fx.dir.to_string_lossy()),
+        Spawn::default()
+            .env("AGY_PTC_TEST_TEMP_DIR", fx.dir.to_string_lossy())
+            .env("AGY_PTC_TEST_STATS_DIR", stats_dir.to_string_lossy()),
     );
     let id = c.alloc_id();
     c.send_call(
         id,
         "run_code",
         json!({
-            "code": fx.program("agg", N, false),
+            "code": fx.program_summary_only("agg", N),
             "cwd": common::repo_root().to_string_lossy(),
             "timeout_ms": 170000
         }),
@@ -254,6 +271,23 @@ fn aggregate_capture_memory_is_bounded() {
     let (text, is_error) = text_of(&r);
     let peak = node_peak(&node);
     eprintln!("N={N}: isError={is_error} node_peak={}MB {}", peak / MB, &text[..text.len().min(300)]);
+    // 先确认命令真的都跑了，否则内存断言会空转
+    assert!(!is_error, "{text}");
+    let v: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{e}: {text}"));
+    check_summary(&v, N, "agg");
+    // 单条保留多少取决于抢到的额度，只能断言非空；运行时读到的原始字节总数则是确定的
+    assert!(v["sum"].as_array().unwrap().iter().all(|s| s[4].as_u64().unwrap() > 0), "{v}");
+    assert!(c.shutdown_graceful(Duration::from_secs(10)).1);
+    let records: Vec<Value> = std::fs::read_dir(&stats_dir)
+        .unwrap()
+        .flat_map(|e| {
+            let text = std::fs::read_to_string(e.unwrap().path()).unwrap();
+            text.lines().map(|l| serde_json::from_str(l).unwrap()).collect::<Vec<Value>>()
+        })
+        .collect();
+    assert_eq!(records.len(), 1, "{records:?}");
+    let helpers = &records[0]["helpers"];
+    assert_eq!((&helpers["run"], &helpers["helper_bytes"]), (&json!(N), &json!(N * 33 * MB)), "{helpers}");
     assert!(peak < 1024 * MB, "Node 峰值工作集 {} MB", peak / MB);
     let _ = wait_marker_gone(&fx.marker(), Duration::from_secs(5));
 }
