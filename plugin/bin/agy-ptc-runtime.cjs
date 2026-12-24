@@ -1,4 +1,4 @@
-// agy-ptc-runtime version=0.2.0 source-hash=a83cf9f2b0a63137
+// agy-ptc-runtime version=0.2.0 source-hash=b11967b489808db6
 "use strict";
 var __getOwnPropNames = Object.getOwnPropertyNames;
 var __commonJS = (cb, mod) => function __require() {
@@ -1075,7 +1075,7 @@ var require_helper = __commonJS({
         if (cmdLineLen > CMD_MAX_COMMAND_LINE) {
           throw tagError(
             new RangeError(
-              `run: cmd.exe command line for ${file} is ${cmdLineLen} chars, over the ${CMD_MAX_COMMAND_LINE} limit; shorten arguments, pass inputs via a file/stdin, or fall back to native run_command`
+              `run: cmd.exe command line for ${file} is ${cmdLineLen} chars, over the ${CMD_MAX_COMMAND_LINE} limit; shorten arguments, pass inputs via a file, or fall back to native run_command`
             ),
             "helper_invalid_args"
           );

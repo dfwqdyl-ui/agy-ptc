@@ -165,7 +165,7 @@ function prepareCommand(file, args, opts, name = 'run') {
       throw tagError(
         new RangeError(
           `run: cmd.exe command line for ${file} is ${cmdLineLen} chars, over the ${CMD_MAX_COMMAND_LINE} limit; ` +
-            `shorten arguments, pass inputs via a file/stdin, or fall back to native run_command`,
+            `shorten arguments, pass inputs via a file, or fall back to native run_command`,
         ),
         'helper_invalid_args',
       );
