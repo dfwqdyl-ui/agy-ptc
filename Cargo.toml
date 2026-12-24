@@ -1,6 +1,6 @@
 [package]
 name = "agy-ptc"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Antigravity 程序化工具调用（PTC）插件的监管进程"
 license = "MIT"

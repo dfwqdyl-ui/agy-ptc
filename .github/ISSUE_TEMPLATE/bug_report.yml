@@ -12,7 +12,7 @@ body:
     attributes:
       label: agy-ptc version
       description: Output of `agy-ptc --version`
-      placeholder: "agy-ptc 0.1.0"
+      placeholder: "agy-ptc 0.2.0"
     validations:
       required: true
   - type: input
