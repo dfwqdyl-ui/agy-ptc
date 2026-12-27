@@ -66,13 +66,13 @@ pub enum Handshake {
 
 impl Handshake {
     pub const ALL: [Handshake; 2] = [Handshake::Discover, Handshake::Initialize];
-    pub const DEFAULT: [Handshake; 1] = [Handshake::Discover];
+    const DEFAULT: [Handshake; 1] = [Handshake::Discover];
 
     /// 默认返回宿主实际使用的 `Discover` 单路径；仅当 `AGY_PTC_TEST_ALL_HANDSHAKES=1` 时返回完整双握手矩阵。
     /// 协议契约专项测试（工具发现、基础调用、取消、在途断连、优雅关闭、跨调用会话、统计与子码守卫）直接遍历 `Handshake::ALL`。
     pub fn matrix() -> &'static [Handshake] {
-        static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *ALL.get_or_init(|| std::env::var("AGY_PTC_TEST_ALL_HANDSHAKES").ok().as_deref() == Some("1")) {
+        static USE_ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *USE_ALL.get_or_init(|| std::env::var("AGY_PTC_TEST_ALL_HANDSHAKES").ok().as_deref() == Some("1")) {
             &Self::ALL
         } else {
             &Self::DEFAULT

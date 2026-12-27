@@ -277,7 +277,8 @@ fn parse_scripts_with_ps51(ps51: &Path, dir: &Path, names: &[&str]) -> Output {
 #[test]
 fn ps51_batch_parse_handles_spaces_quotes_and_reports_second_script_error() {
     let Some(ps51) = find_ps51() else { return };
-    let dir = common::temp_root("ps51-parse").join("dir 'a b'");
+    let root = common::temp_root("ps51-parse");
+    let dir = root.join("dir 'a b'");
     fs::create_dir_all(&dir).unwrap();
     fs::write(dir.join("first.ps1"), "Write-Output 'ok'\n").unwrap();
     fs::write(dir.join("second.ps1"), "Write-Output 'ok2'\n").unwrap();
