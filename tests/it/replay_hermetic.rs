@@ -41,7 +41,16 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// 每条用例的看门狗：A 侧进程与 B 侧调用各自的上限。
 const CASE_WATCHDOG: Duration = Duration::from_secs(90);
 const PROGRAM_TIMEOUT_MS: u64 = 60_000;
-const WORKERS: usize = 4;
+const PERF_WORKERS: usize = 4;
+
+fn worker_count() -> usize {
+    let perf = std::env::var("AGY_PTC_TEST_PERF").unwrap_or_default();
+    if perf == "1" || perf == "record" {
+        PERF_WORKERS
+    } else {
+        std::thread::available_parallelism().map_or(PERF_WORKERS, |n| n.get().clamp(PERF_WORKERS, 8))
+    }
+}
 /// 夹具里所有文件和目录的修改时间（2024-01-02 03:04:05 UTC）。
 const FIXED_MTIME_SECS: u64 = 1_704_164_645;
 
@@ -1133,10 +1142,11 @@ fn suite(name: &str, build: &Build, pick: impl Fn(&Case) -> bool, metrics: bool)
     let template = temp.join("template");
     build_template(&template, &shared);
     let t0 = Instant::now();
+    let workers = worker_count();
     let queue = Mutex::new(work.into_iter());
     let outcome = Mutex::new(Outcome::default());
     std::thread::scope(|s| {
-        for i in 0..WORKERS {
+        for i in 0..workers {
             let (shared, template, base, queue, outcome) =
                 (shared.clone(), template.clone(), temp.to_path_buf(), &queue, &outcome);
             s.spawn(move || {
@@ -1158,7 +1168,7 @@ fn suite(name: &str, build: &Build, pick: impl Fn(&Case) -> bool, metrics: bool)
     let mut o = outcome.into_inner().unwrap();
     // 只读用例共用的夹具跑完后必须与模板一致：漏标 mutates 的用例会让结果取决于调度顺序
     let want = tree_digest(&template);
-    for i in 0..WORKERS {
+    for i in 0..workers {
         for side in ['a', 'b'] {
             let d = side_root(&temp, &format!("w{i}ro"), side);
             if d.exists() && tree_digest(&d) != want {
@@ -1167,10 +1177,10 @@ fn suite(name: &str, build: &Build, pick: impl Fn(&Case) -> bool, metrics: bool)
         }
     }
     if metrics {
-        report_metrics(name, &o.metrics, &shared, wall);
+        report_metrics(name, &o.metrics, &shared, wall, workers);
     }
     eprintln!(
-        "replay {name}: 通过 {}，失败 {}，跳过 {}，墙钟 {:.1}s（{WORKERS} 个 worker）",
+        "replay {name}: 通过 {}，失败 {}，跳过 {}，墙钟 {:.1}s（{workers} 个 worker）",
         o.passed,
         o.failures.len(),
         skipped.len(),
@@ -1189,7 +1199,7 @@ fn run_suite(name: &str, pick: impl Fn(&Case) -> bool) {
 
 /// 指标写到 target/replay-hermetic/metrics-<套件>.json，打印 P50/P95 与字节比；
 /// `AGY_PTC_TEST_PERF=1` 时与 perf/baseline.json 的 `replay` 节比较，`=record` 时只改写该节。
-fn report_metrics(name: &str, metrics: &[Value], shared: &Shared, wall: Duration) {
+fn report_metrics(name: &str, metrics: &[Value], shared: &Shared, wall: Duration, workers: usize) {
     let mut summary = serde_json::Map::new();
     for leg in ["pwsh", "run"] {
         let m: Vec<&Value> = metrics.iter().filter(|m| m["leg"] == leg && m.get("a_ms").is_some()).collect();
@@ -1212,7 +1222,7 @@ fn report_metrics(name: &str, metrics: &[Value], shared: &Shared, wall: Duration
     }
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).parent().unwrap().join("replay-hermetic");
     std::fs::create_dir_all(&dir).unwrap();
-    let doc = json!({ "suite": name, "profile": profile(), "wall_s": wall.as_secs_f64(), "workers": WORKERS,
+    let doc = json!({ "suite": name, "profile": profile(), "wall_s": wall.as_secs_f64(), "workers": workers,
                       "tools": shared.tools, "summary": summary, "cases": metrics });
     std::fs::write(dir.join(format!("metrics-{name}.json")), serde_json::to_string_pretty(&doc).unwrap()).unwrap();
     perf_check(name, &summary);

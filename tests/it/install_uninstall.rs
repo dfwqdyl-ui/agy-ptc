@@ -232,33 +232,77 @@ fn powershell_scripts_have_utf8_bom() {
     }
 }
 
-#[test]
-fn windows_powershell_51_parses_and_runs_install_inplace_and_uninstall() {
+fn find_ps51() -> Option<PathBuf> {
     let windir = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
     let ps51 = PathBuf::from(windir).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
-    if !ps51.is_file() {
-        assert!(
-            std::env::var_os("AGY_PTC_TEST_REQUIRE_ALL").is_none(),
-            "Windows PowerShell 5.1 missing: {}",
-            ps51.display()
-        );
-        eprintln!("SKIPPED: Windows PowerShell 5.1 missing: {}", ps51.display());
-        return;
+    if ps51.is_file() {
+        return Some(ps51);
     }
+    assert!(
+        std::env::var_os("AGY_PTC_TEST_REQUIRE_ALL").is_none(),
+        "Windows PowerShell 5.1 missing: {}",
+        ps51.display()
+    );
+    eprintln!("SKIPPED: Windows PowerShell 5.1 missing: {}", ps51.display());
+    None
+}
 
-    // 1. 语法解析零错误
-    for name in ["install.ps1", "uninstall.ps1"] {
-        let script = common::repo_root().join(name);
-        let parse_cmd = format!(
-            "$tokens = $null; $errs = $null; [System.Management.Automation.Language.Parser]::ParseFile('{}', [ref]$tokens, [ref]$errs) | Out-Null; if ($errs.Count -gt 0) {{ $errs | ForEach-Object {{ Write-Error $_ }}; exit 1 }}",
-            script.display().to_string().replace('\'', "''")
-        );
-        let out = Command::new(&ps51)
-            .args(["-NoProfile", "-Command", &parse_cmd])
-            .output()
-            .unwrap_or_else(|e| panic!("调用 powershell.exe 解析 {name} 失败：{e}"));
-        assert!(out.status.success(), "Windows PowerShell 5.1 解析 {name} 失败：{}", output_text(&out));
-    }
+/// 在单次 `powershell.exe` 进程内批量语法解析 `dir` 下的指定脚本。
+/// 目录通过非 `AGY_PTC_TEST_*` 环境变量传入并用 `Join-Path` 拼接，避免路径中的空格与单引号被命令行转义破坏。
+fn parse_scripts_with_ps51(ps51: &Path, dir: &Path, names: &[&str]) -> Output {
+    let list = names.iter().map(|n| format!("'{}'", n.replace('\'', "''"))).collect::<Vec<_>>().join(", ");
+    let parse_cmd = format!(
+        "foreach ($name in @({list})) {{ \
+            $tokens = $null; $errs = $null; \
+            $path = Join-Path $env:PTC_PS51_PARSE_DIR $name; \
+            try {{ \
+                [System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$errs) | Out-Null \
+            }} catch {{ \
+                Write-Error \"$name : $_\"; exit 1 \
+            }}; \
+            if ($errs.Count -gt 0) {{ \
+                Write-Error \"$name : 语法错误\"; \
+                $errs | ForEach-Object {{ Write-Error \"$name : $_\" }}; \
+                exit 1 \
+            }} \
+        }}"
+    );
+    Command::new(ps51)
+        .args(["-NoProfile", "-Command", &parse_cmd])
+        .env("PTC_PS51_PARSE_DIR", dir)
+        .output()
+        .unwrap_or_else(|e| panic!("调用 powershell.exe 批量解析 {:?} 失败：{e}", names))
+}
+
+#[test]
+fn ps51_batch_parse_handles_spaces_quotes_and_reports_second_script_error() {
+    let Some(ps51) = find_ps51() else { return };
+    let dir = common::temp_root("ps51-parse").join("dir 'a b'");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("first.ps1"), "Write-Output 'ok'\n").unwrap();
+    fs::write(dir.join("second.ps1"), "Write-Output 'ok2'\n").unwrap();
+
+    let ok = parse_scripts_with_ps51(&ps51, &dir, &["first.ps1", "second.ps1"]);
+    assert!(ok.status.success(), "含空格与单引号目录的合法脚本应解析通过：{}", output_text(&ok));
+
+    fs::write(dir.join("second.ps1"), "function broken {\n").unwrap();
+    let bad = parse_scripts_with_ps51(&ps51, &dir, &["first.ps1", "second.ps1"]);
+    assert!(!bad.status.success(), "第二个脚本存在语法错误时应返回非零退出码：{}", output_text(&bad));
+    let stderr = String::from_utf8_lossy(&bad.stderr);
+    assert!(stderr.contains("second.ps1"), "stderr 应报告出错脚本名 second.ps1：{stderr}");
+}
+
+#[test]
+fn windows_powershell_51_parses_and_runs_install_inplace_and_uninstall() {
+    let Some(ps51) = find_ps51() else { return };
+
+    // 1. 单次 PS 5.1 进程批量语法解析零错误
+    let parse = parse_scripts_with_ps51(&ps51, &common::repo_root(), &["install.ps1", "uninstall.ps1"]);
+    assert!(
+        parse.status.success(),
+        "Windows PowerShell 5.1 批量解析 install.ps1/uninstall.ps1 失败：{}",
+        output_text(&parse)
+    );
 
     // 2. 隔离临时目录跑通安装、原地重复安装（-SourceDir == <pluginsRoot>\agy-ptc）与卸载
     let root = common::temp_root("ps51-install");
