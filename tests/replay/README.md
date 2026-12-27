@@ -2,17 +2,17 @@
 
 把一次真实命令差分回放的结果固化成两层回归测试：
 
-- **封闭层**（本目录与 `tests/replay_hermetic.rs`）：任何装了 Node 24 的 Windows 机器都能跑，`cargo test` 默认运行核心子集。
+- **封闭层**（本目录与 `tests/it/replay_hermetic.rs`）：任何装了 Node 24 的 Windows 机器都能跑，`cargo test` 默认运行核心子集。
 - **本地层**（`tools/replay/`）：只在本机选择性开启，从本机会话记录重新提取命令，在副本里回放。用法、配置与隔离护栏见该目录自己的说明，本文只讲封闭层。
 
 ## 怎么跑
 
 | 命令 | 跑什么 |
 |---|---|
-| `cargo test --test replay_hermetic` | 核心子集（`core: true`，每种故障机制至少一条）、用例文件自检、三项独立断言、故障注入变红证明、落盘硬上限 |
-| `AGY_PTC_TEST_HEAVY=1 cargo test --test replay_hermetic` | 另外跑全量用例 |
-| `AGY_PTC_TEST_PERF=1 cargo test --test replay_hermetic` | 另外把耗时与 `perf/baseline.json` 的 `replay` 节比较并断言 |
-| `AGY_PTC_TEST_PERF=record cargo test --test replay_hermetic replay_core` | 重新录制 `replay` 节（只改写这一节）；录制和判定都建议带 `replay_core` 过滤，让核心套件单独运行，不与同文件的其他测试并行 |
+| `cargo test --test it replay_hermetic::` | 核心子集（`core: true`，每种故障机制至少一条）、用例文件自检、三项独立断言、故障注入变红证明、落盘硬上限 |
+| `AGY_PTC_TEST_HEAVY=1 cargo test --test it replay_hermetic::` | 另外跑全量用例 |
+| `AGY_PTC_TEST_PERF=1 cargo test --test it replay_hermetic::` | 另外把耗时与 `perf/baseline.json` 的 `replay` 节比较并断言 |
+| `AGY_PTC_TEST_PERF=record cargo test --test it replay_hermetic::replay_core` | 重新录制 `replay` 节（只改写这一节）；录制和判定都建议带 `replay_core` 过滤，让核心套件单独运行，不与同文件的其他测试并行 |
 | `AGY_PTC_TEST_REQUIRE_ALL=1 ...` | 缺 pwsh、git、rg、node 时直接失败，而不是跳过 |
 
 每次运行都会：
@@ -21,7 +21,7 @@
 - 把每条用例的基准耗时、agy-ptc 耗时、原生输出字节数、返回体字节数写到 `target/replay-hermetic/metrics-<套件>.json`，并打印两条执行腿各自的 P50/P95、额外耗时与字节比；
 - 缺少外部工具的用例打印 `SKIPPED:` 并计入跳过数。
 
-默认运行的耗时（debug 构建，4 个 worker，本机 32 核；测量时机器上另有一个长时间运行的回放任务占用 CPU，数字偏高）：`cargo test --test replay_hermetic` 连跑 3 次，测试二进制分别用时 14.4 s、13.2 s、16.2 s，其中核心子集墙钟 12.3 s、11.4 s、13.8 s。`cargo test` 逐个运行测试二进制，所以默认全量测试大约因此多出 15 s。全量用例（HEAVY）墙钟约 43–48 s。`perf/baseline.json` 的 `replay` 节也是在同样的负载下录制的。
+默认运行的耗时（debug 构建，4 个 worker，本机 32 核；测量时机器上另有一个长时间运行的回放任务占用 CPU，数字偏高）：`cargo test --test it replay_hermetic::` 连跑 3 次，测试二进制分别用时 14.4 s、13.2 s、16.2 s，其中核心子集墙钟 12.3 s、11.4 s、13.8 s。`cargo test` 逐个运行测试二进制，所以默认全量测试大约因此多出 15 s。全量用例（HEAVY）墙钟约 43–48 s。`perf/baseline.json` 的 `replay` 节也是在同样的负载下录制的。
 
 失败信息的格式是 `[用例 id 执行腿 握手路径] 第一个不一致的字段：说明`，同一次运行里所有失败的用例一起列出。
 
@@ -69,7 +69,7 @@
 |---|---|---|
 | `id` | 是 | 原语料的稳定 id（`c` 开头），用于追溯；合成用例以 `s` 开头，由内容哈希得出 |
 | `synthetic` | 否 | 语料里找不到形状对应的命令、为覆盖某种机制（启动失败、GBK 直通、进度输出、超过 1 MiB 等）而写的用例 |
-| `tags` | 是 | 特征标签；`tests/replay_hermetic.rs` 的 `CORE_MECHANISMS` 列出核心子集必须覆盖的标签 |
+| `tags` | 是 | 特征标签；`tests/it/replay_hermetic.rs` 的 `CORE_MECHANISMS` 列出核心子集必须覆盖的标签 |
 | `leg` | 是 | `pwsh`、`run` 或 `both` |
 | `script` / `argv` | 按 `leg` | pwsh 脚本，或 run 的 argv（`both` 两个都要） |
 | `compare` | 是 | 比较档位，见下 |
@@ -101,14 +101,14 @@
 3. 写 `preserved`，并让 `expect` 里至少有一个字面量：这个特征一旦在改写或执行中丢失，字面量就不会出现。坏 ref 一类的失败用例要证明失败发生在预期的那一步（例如断言 `bad revision`，同时断言不含 `not a git repository`）。
 4. 写文件、重定向的用例标 `mutates: true`，并在 `expect.files` 里写夹具状态断言。
 5. 不要依赖本机语言：pwsh 和 cmd 的错误消息会本地化，断言里用 cmdlet 名、路径等不随语言变化的部分。
-6. 跑 `AGY_PTC_TEST_HEAVY=1 cargo test --test replay_hermetic`。基准侧不满足 `expect` 时，失败信息里有基准的实际输出，据此修正用例。
+6. 跑 `AGY_PTC_TEST_HEAVY=1 cargo test --test it replay_hermetic::`。基准侧不满足 `expect` 时，失败信息里有基准的实际输出，据此修正用例。
 7. 如果新用例暴露了 agy-ptc 的真实差异，不要为了变绿去改用例：先报告，再决定修 agy-ptc 还是把它记成预期差异。
 
 ### 脱敏与密钥扫描
 
 提交进仓库的用例只能含改写后的内容：不能有真实路径、用户名、项目名，不能有原项目里的标识符，也不能有原 here-string 的载荷。
 
-- 仓库内的自检（`cases_file_is_well_formed_and_covers_every_mechanism`）用通用模式扫描 `cases.jsonl` 和本文件：盘符绝对路径、用户目录片段、常见密钥前缀、口令和令牌赋值一类片段。模式清单见 `tests/replay_hermetic.rs` 的 `hygiene_violations`（本文件不重复列出，否则会被自己扫到）。
+- 仓库内的自检（`cases_file_is_well_formed_and_covers_every_mechanism`）用通用模式扫描 `cases.jsonl` 和本文件：盘符绝对路径、用户目录片段、常见密钥前缀、口令和令牌赋值一类片段。模式清单见 `tests/it/replay_hermetic.rs` 的 `hygiene_violations`（本文件不重复列出，否则会被自己扫到）。
 - 提交前另做一次本地扫描：从语料的 `cwd`、`cwds`、`workspaces` 字段提取真实路径的每一级目录名和用户名，生成拒绝清单，再对所有新提交的文件（用例、本文件、测试源码）和提交说明做不区分大小写的查找。拒绝清单本身含真实名字，只放在本机临时目录，不进仓库。
 
 ## 变红证明
@@ -116,9 +116,9 @@
 要证明这一层对已知的坏版本会报错。两次红灯的失效点不同。
 
 1. **故障注入（常驻用例 `replay_layer_detects_injected_capture_fault`）**：把仓库里的运行时复制到临时目录，在 helper 的采集路径上把锚点 `stdout: text(streams[0]),` 替换成 `stdout: text(streams[0]).slice(0, -1),`（丢掉 stdout 的最后一个字符；锚点必须恰好命中一次），MCP 照常工作。三条用例都必须在“字段 stdout 不同”上失败。
-   - 手动对核心子集复现：把同样修改过的运行时交给 `AGY_PTC_TEST_REPLAY_RUNTIME`，再跑 `cargo test --test replay_hermetic replay_core`。stdout 非空的 pwsh 腿用例全部在“字段 stdout 不同”上失败；run 腿不经过这段代码，照常通过。
+   - 手动对核心子集复现：把同样修改过的运行时交给 `AGY_PTC_TEST_REPLAY_RUNTIME`，再跑 `cargo test --test it replay_hermetic::replay_core`。stdout 非空的 pwsh 腿用例全部在“字段 stdout 不同”上失败；run 腿不经过这段代码，照常通过。
 2. **旧构建（手动）**：用 bf57deb 的 exe 和同版本的运行时单文件配对，专门证明 E3 修复的问题（`run_code` 正常结束时，程序自己写到 `process.stderr` 的内容被丢弃）。
-   - 命令：`AGY_PTC_TEST_REPLAY_EXE=<旧构建目录>\agy-ptc.exe AGY_PTC_TEST_REPLAY_RUNTIME=<旧构建目录>\agy-ptc-runtime.cjs cargo test --test replay_hermetic replay_core`。
+   - 命令：`AGY_PTC_TEST_REPLAY_EXE=<旧构建目录>\agy-ptc.exe AGY_PTC_TEST_REPLAY_RUNTIME=<旧构建目录>\agy-ptc-runtime.cjs cargo test --test it replay_hermetic::replay_core`。
    - 预期：只有 stderr 非空的 pwsh 腿用例失败（`c02d845780268` 等），失败点都是“返回体：与程序写出的整条流不同”，返回体里缺 stderr 部分；其余核心用例照常通过。
    - 注意：历史回放的程序模板会用 `console.log` 重新打印 `r.stderr`，用那种模板旧构建也能通过，证明不了任何东西。本层的程序直接写 `process.stderr`。
 
@@ -128,17 +128,17 @@
 
 | P0 项 | 测试 | 默认 / HEAVY |
 |---|---|---|
-| 命令执行正确性：参数丢失、转义 | 本层核心与全量用例；`argv_reaches_child_verbatim`；`tests/accept_argv.rs` | 默认（全量用例在 HEAVY） |
-| 命令执行正确性：静默失败、退出码 | 本层带 `exit_code`、`launch_error`、`silent_failure` 标签的用例；`tests/accept_argv.rs` 的 `launch_failures_are_reported` | 默认 |
-| 生命周期：取消 | `tests/timeout_cancel.rs` 的 `cancel_kills_tree_and_sends_no_response`；`tests/concurrency.rs` 的 `cancel_while_queued_dequeues_immediately` | 默认 |
-| 生命周期：超时 | `tests/timeout_cancel.rs`（整段超时）；`tests/clean_end.rs`（单条命令超时） | 默认 |
-| 生命周期：崩溃清理 | `tests/timeout_cancel.rs` 的 `killing_agy_ptc_cleans_up_tree_in_execution_job`；`tests/accept_lifecycle.rs` 的 `killing_agy_ptc_mid_calls_cleans_every_tree` | 默认 |
-| 生命周期：长时间运行无残留、无增长 | `tests/accept_lifecycle.rs` 的 `soak_mixed_calls_leave_no_residue_and_bounded_growth` | HEAVY |
-| 并发上限：排队、排队超时 | `tests/concurrency.rs` | 默认 |
-| 并发上限：共享采集额度 | `tests/accept_concurrency.rs` 的 `aggregate_capture_memory_is_bounded` | 默认 |
-| 并发上限：多路大输出 | `tests/accept_concurrency.rs` 的 `promise_all_big_outputs_in_one_call`、`concurrent_calls_each_with_promise_all_big_outputs` | HEAVY |
-| 回放副作用隔离 | 本层：两侧独立夹具、写文件用例比较两侧夹具状态；守护进程去留见 `tests/clean_end.rs`、`tests/concurrency.rs`；对真实仓库只读等护栏属于本地层 | 默认（本地层另跑） |
-| 输出完整性、落盘 | 本层返回体校验与 `spill_over_hard_cap_keeps_raw_prefix_and_note`；`tests/accept_output.rs`；`tests/spill_limits.rs` | 默认 |
+| 命令执行正确性：参数丢失、转义 | 本层核心与全量用例；`argv_reaches_child_verbatim`；`tests/it/accept_argv.rs` | 默认（全量用例在 HEAVY） |
+| 命令执行正确性：静默失败、退出码 | 本层带 `exit_code`、`launch_error`、`silent_failure` 标签的用例；`tests/it/accept_argv.rs` 的 `launch_failures_are_reported` | 默认 |
+| 生命周期：取消 | `tests/it/timeout_cancel.rs` 的 `cancel_kills_tree_and_sends_no_response`；`tests/it/concurrency.rs` 的 `cancel_while_queued_dequeues_immediately` | 默认 |
+| 生命周期：超时 | `tests/it/timeout_cancel.rs`（整段超时）；`tests/it/clean_end.rs`（单条命令超时） | 默认 |
+| 生命周期：崩溃清理 | `tests/it/timeout_cancel.rs` 的 `killing_agy_ptc_cleans_up_tree_in_execution_job`；`tests/it/accept_lifecycle.rs` 的 `killing_agy_ptc_mid_calls_cleans_every_tree` | 默认 |
+| 生命周期：长时间运行无残留、无增长 | `tests/it/accept_lifecycle.rs` 的 `soak_mixed_calls_leave_no_residue_and_bounded_growth` | HEAVY |
+| 并发上限：排队、排队超时 | `tests/it/concurrency.rs` | 默认 |
+| 并发上限：共享采集额度 | `tests/it/accept_concurrency.rs` 的 `aggregate_capture_memory_is_bounded` | 默认 |
+| 并发上限：多路大输出 | `tests/it/accept_concurrency.rs` 的 `promise_all_big_outputs_in_one_call`、`concurrent_calls_each_with_promise_all_big_outputs` | HEAVY |
+| 回放副作用隔离 | 本层：两侧独立夹具、写文件用例比较两侧夹具状态；守护进程去留见 `tests/it/clean_end.rs`、`tests/it/concurrency.rs`；对真实仓库只读等护栏属于本地层 | 默认（本地层另跑） |
+| 输出完整性、落盘 | 本层返回体校验与 `spill_over_hard_cap_keeps_raw_prefix_and_note`；`tests/it/accept_output.rs`；`tests/it/spill_limits.rs` | 默认 |
 | 性能 | 本层 `AGY_PTC_TEST_PERF`；`tests/accept_perf.rs` | 只在 PERF 下 |
 
 ## 已知局限

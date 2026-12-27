@@ -59,9 +59,9 @@ together whenever a guarded contract changes:
 1. **Module dependency direction**:
    Follow [docs/adr/0001-module-dependency-direction.md](docs/adr/0001-module-dependency-direction.md)
    (`main` → `mcp`, `doctor` → `supervisor` → `output` → `config`; `stats` → `config`, used by
-   `mcp` and `main`). Enforced by `tests/architecture.rs`.
+   `mcp` and `main`). Enforced by `tests/it/architecture.rs`.
 2. **MCP tool snapshot**:
-   `tests/plugin_delivery.rs` checks the exact `tools/list` output (names, descriptions, and
+   `tests/it/plugin_delivery.rs` checks the exact `tools/list` output (names, descriptions, and
    `inputSchema`) against `tests/snapshots/tools_list.json`. Only update the snapshot when a
    tool-surface change is intentionally reviewed and approved.
 3. **Document / constant consistency (`doc_facts`)**:
@@ -69,10 +69,10 @@ together whenever a guarded contract changes:
    `README.md`, `README.zh-CN.md`, `plugin/INSTALL.md`, and `plugin/rules/AGENTS.md` (such as
    timeout and output-budget constants) match the Rust constants.
 4. **Runtime bundle consistency**:
-   `tests/runtime_bundle.rs` runs `runtime/build.cjs --check` to ensure the committed
+   `tests/it/runtime_bundle.rs` runs `runtime/build.cjs --check` to ensure the committed
    `plugin/bin/agy-ptc-runtime.cjs` matches its source hash.
 5. **Plugin install manifest**:
-   `tests/plugin_delivery.rs` asserts that `$installFiles` in `package.ps1` and `install.ps1` matches
+   `tests/it/plugin_delivery.rs` asserts that `$installFiles` in `package.ps1` and `install.ps1` matches
    `git ls-files plugin` plus `bin/agy-ptc.exe`.
 
 ## Pull Request Guidelines

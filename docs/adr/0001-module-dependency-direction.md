@@ -23,7 +23,7 @@ spec 实现决策 1 把监管进程分成 `mcp`、`supervisor`、`output`、`doc
 
 ## 约束
 
-`tests/architecture.rs` 扫描每个模块的源码（`src/<模块>.rs` 和 `src/<模块>/**/*.rs`），去掉注释和字符串后收集 `crate::<模块>` 引用（`use` 语句、跨行的 `use crate::{...}`、行内路径和退到 crate 根的 `super::…::<模块>` 都算，引用自身模块的不算；`crate::*`、`crate::{self as x}` 这类看不出目标的写法一律算违规），不在上表允许范围内就失败。内联的 `mod x { … }` 里退到根要多一个 `super`。它是词法扫描，不覆盖宏展开后的路径、`#[path]`、原始标识符 `r#x`、C 字符串 `cr"…"`、直接嵌套的 `crate::{{a}}`、分组里的 `super::{super::x}` 和别名 `use crate as x`、`use super as x`；这些写法本仓库没有用到。新增模块或新增一条依赖边时，先改本 ADR 的表，再改守卫测试里的同一张表。
+`tests/it/architecture.rs` 扫描每个模块的源码（`src/<模块>.rs` 和 `src/<模块>/**/*.rs`），去掉注释和字符串后收集 `crate::<模块>` 引用（`use` 语句、跨行的 `use crate::{...}`、行内路径和退到 crate 根的 `super::…::<模块>` 都算，引用自身模块的不算；`crate::*`、`crate::{self as x}` 这类看不出目标的写法一律算违规），不在上表允许范围内就失败。内联的 `mod x { … }` 里退到根要多一个 `super`。它是词法扫描，不覆盖宏展开后的路径、`#[path]`、原始标识符 `r#x`、C 字符串 `cr"…"`、直接嵌套的 `crate::{{a}}`、分组里的 `super::{super::x}` 和别名 `use crate as x`、`use super as x`；这些写法本仓库没有用到。新增模块或新增一条依赖边时，先改本 ADR 的表，再改守卫测试里的同一张表。
 
 ## 不采纳的方案
 

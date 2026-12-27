@@ -39,7 +39,7 @@ flowchart LR
     Fallback -.-> Agent
 ```
 
-The Rust supervisor follows a strict four-layer unidirectional module architecture documented in [docs/adr/0001-module-dependency-direction.md](docs/adr/0001-module-dependency-direction.md) and enforced by [tests/architecture.rs](tests/architecture.rs):
+The Rust supervisor follows a strict four-layer unidirectional module architecture documented in [docs/adr/0001-module-dependency-direction.md](docs/adr/0001-module-dependency-direction.md) and enforced by [tests/it/architecture.rs](tests/it/architecture.rs):
 
 - `mcp` / `doctor` → `supervisor` → `output` → `config`
 - `stats` → `config` (same layer as `output`, used by `mcp` and `main`, not `doctor`)
@@ -189,7 +189,7 @@ When output exceeds `max_output_bytes` (default `8,800` bytes), the response pre
 2. **Selective server-side fallback hints**: for unrecoverable PTC/environment/infrastructure faults defined in `FaultKind::suggests_native_fallback()` ([src/output/mod.rs](src/output/mod.rs))—such as missing Node.js, runtime, Job/pipe failures, runtime version mismatch, or missing `pwsh`/Git Bash—the server appends `; fallback: use native run_command`. User script syntax errors and missing user commands (`ENOENT`) do **not** emit misleading fallback hints. Neither do `store`/`load` errors, because `run_command` cannot restore stashed data.
 3. **Agent routing contract**: [plugin/rules/AGENTS.md](plugin/rules/AGENTS.md) instructs agents to immediately fall back to native `run_command` (or native file tools) when PTC is unavailable, reports environment/runtime errors, hits the 170-second or queue timeout, or runs into batch/interactive limits instead of retrying in a loop. `store`/`load` errors are the exception: agents regenerate the intermediate result or adjust how they use the stash first.
 
-Verified by [tests/fallback_degradation.rs](tests/fallback_degradation.rs).
+Verified by [tests/it/fallback_degradation.rs](tests/it/fallback_degradation.rs).
 
 ## Security Model & Boundaries
 

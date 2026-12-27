@@ -22,7 +22,7 @@
         "samples": 9
       }
     },
-    "note": "由 AGY_PTC_TEST_PERF=record cargo test --test replay_hermetic 写入（只改写本节）；键为 <构建档位>/<套件>，值为 agy-ptc 相对原生基准的额外耗时"
+    "note": "由 AGY_PTC_TEST_PERF=record cargo test --test it replay_hermetic:: 写入（只改写本节）；键为 <构建档位>/<套件>，值为 agy-ptc 相对原生基准的额外耗时"
   },
   "samples": 30,
   "shapes": {

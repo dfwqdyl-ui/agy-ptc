@@ -39,7 +39,7 @@ flowchart LR
     Fallback -.-> Agent
 ```
 
-Rust 监管进程采用四层单向模块依赖架构（详见 [docs/adr/0001-module-dependency-direction.md](docs/adr/0001-module-dependency-direction.md)，由 [tests/architecture.rs](tests/architecture.rs) 守卫）：
+Rust 监管进程采用四层单向模块依赖架构（详见 [docs/adr/0001-module-dependency-direction.md](docs/adr/0001-module-dependency-direction.md)，由 [tests/it/architecture.rs](tests/it/architecture.rs) 守卫）：
 
 - `mcp` / `doctor` → `supervisor` → `output` → `config`
 - `stats` → `config`（与 `output` 同层，供 `mcp` 和 `main` 使用，不接入 `doctor`）
@@ -189,7 +189,7 @@ pwsh -File uninstall.ps1 -PurgeData
 2. **服务端精准回退指引**：对于 [src/output/mod.rs](src/output/mod.rs) 中 `FaultKind::suggests_native_fallback()` 标记的不可恢复 PTC/环境/运行时基础设施故障（如缺失 Node/Runtime/Job/Pipe/`pwsh`/Git Bash、运行时版本不匹配等），返回结果自动附加 `; fallback: use native run_command`；用户脚本语法错误或命令不存在（`ENOENT`）不会误报降级；`store`/`load` 出错也不附加该提示，因为 `run_command` 恢复不了暂存数据。
 3. **Agent 路由规则兜底**：随插件分发的 [plugin/rules/AGENTS.md](plugin/rules/AGENTS.md) 明确指示 Agent 在 PTC 不可用、环境报错、触发 170 秒/队列超时或批处理/交互受限时立即回退原生工具，避免死循环重试。`store`/`load` 出错是例外：先重新生成中间结果或调整用法。
 
-以上行为由集成测试 [tests/fallback_degradation.rs](tests/fallback_degradation.rs) 覆盖验证。
+以上行为由集成测试 [tests/it/fallback_degradation.rs](tests/it/fallback_degradation.rs) 覆盖验证。
 
 ## 安全模型与边界
 
