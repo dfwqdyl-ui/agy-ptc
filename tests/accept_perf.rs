@@ -3,7 +3,7 @@
 //! - `AGY_PTC_TEST_PERF=1`：回归判定，任一形态的 P95 超过基线 1.5 倍判失败；基线的构建档位（debug/release）
 //!   与当前不同时不比较。不同机器差异很大，所以默认不跑。
 //! - `AGY_PTC_TEST_PERF=record`：重新测量并写入 `perf/baseline.json` 里本文件负责的字段（`shapes` 等），
-//!   保留文件里的其他节（如 `tests/replay_hermetic.rs` 写入的 `replay`）。
+//!   保留文件里的其他节（如 `tests/it/replay_hermetic.rs` 写入的 `replay`）。
 //! - 未设置：打印 `SKIPPED:` 并返回。
 //!
 //! 时延从测试发出 `tools/call` 到收到响应（走宿主实际使用的 discover 握手路径），原生 pwsh 一项是测试直接启动

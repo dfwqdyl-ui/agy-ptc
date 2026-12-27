@@ -613,7 +613,7 @@ fn parent_sentinel_stats_dir_is_isolated_in_child_process() {
         .args(["--ignored", "--exact", "stats_privacy_resilience::sentinel_isolation_child_probe", "--nocapture"])
         .env("AGY_PTC_STATS_DIR", &sentinel)
         .env("AGY_PTC_STATS_CAPTURE_CONTEXT", "1")
-        .env("AGY_PTC_TEST_SENTINEL_DONE_FILE", &done_file)
+        .env("PTC_IT_SENTINEL_DONE_FILE", &done_file)
         .output()
         .expect("spawn child test process");
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -637,8 +637,7 @@ fn parent_sentinel_stats_dir_is_isolated_in_child_process() {
 fn sentinel_isolation_child_probe() {
     assert!(std::env::var_os("AGY_PTC_STATS_DIR").is_some(), "parent must inject sentinel AGY_PTC_STATS_DIR");
     let done_file = PathBuf::from(
-        std::env::var_os("AGY_PTC_TEST_SENTINEL_DONE_FILE")
-            .expect("parent must inject AGY_PTC_TEST_SENTINEL_DONE_FILE"),
+        std::env::var_os("PTC_IT_SENTINEL_DONE_FILE").expect("parent must inject PTC_IT_SENTINEL_DONE_FILE"),
     );
 
     // 1. 公共 MCP Client 必须清除父进程哨兵目录，不写入哨兵目录

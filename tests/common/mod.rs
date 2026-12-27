@@ -758,7 +758,7 @@ const FAKE_NODE_SRC: &str = r#"fn main() {
 // 测试开关（只由测试读取，监管进程和运行时都不读；登记在 src/config.rs）：
 // - `AGY_PTC_TEST_HEAVY`：设置后才跑重量级用例（大输出并发、浸泡）；不设时打印 `SKIPPED:` 并返回。
 // - `AGY_PTC_TEST_PERF`：`1` 时跑性能回归判定；`record` 时重新测量并写入 `perf/baseline.json`；
-//   同时控制 `tests/stats_cli_and_perf.rs` 里统计开关 A/B 的 P95 对照（设为 `1` 或 `record` 时运行）。
+//   同时控制 `tests/it/stats_cli_and_perf.rs` 里统计开关 A/B 的 P95 对照（设为 `1` 或 `record` 时运行）。
 // - `AGY_PTC_TEST_REQUIRE_ALL`：缺少 pwsh 或 Git Bash 时直接失败，而不是跳过。
 
 pub const MB: usize = 1024 * 1024;
@@ -887,7 +887,7 @@ pub mod stats {
     }
 }
 
-// ---- 截断标记解析（tests/replay_hermetic.rs、accept_output.rs、spill_limits.rs 共用） ----
+// ---- 截断标记解析（tests/it/replay_hermetic.rs、accept_output.rs、spill_limits.rs 共用） ----
 
 /// 截断标记 `[truncated: 省略 X 字节；完整输出 Y 字节 / Z 行：路径；附注...]` 的各部分。
 #[derive(Debug)]
@@ -937,7 +937,7 @@ pub fn count_lines(b: &[u8]) -> u64 {
     n + u64::from(b.last().is_some_and(|&x| x != b'\n'))
 }
 
-// ---- stats JSON 顶层契约校验（tests/stats_cli_and_perf.rs、stats_build_version.rs 共用） ----
+// ---- stats JSON 顶层契约校验（tests/it/stats_cli_and_perf.rs、stats_build_version.rs 共用） ----
 
 /// `agy-ptc stats --json`（`schema_version: 1`）冻结的顶层 9 键（按字典序）。
 #[allow(dead_code)]
@@ -973,7 +973,7 @@ pub fn read_stats(dir: &Path) -> Vec<Value> {
     lines.map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("{e}: {l}"))).collect()
 }
 
-// ---- run_code 用例底座（tests/helper_queue.rs、stash.rs、stash_lock.rs） ----
+// ---- run_code 用例底座（tests/it/helper_queue.rs、stash.rs、stash_lock.rs） ----
 
 /// 一个用例的工作目录、服务端临时根、统计目录和服务端。
 pub struct Case {
@@ -1051,7 +1051,7 @@ impl Case {
     }
 }
 
-// ---- 暂存（store/load）用例共用（tests/stash.rs、stash_lock.rs） ----
+// ---- 暂存（store/load）用例共用（tests/it/stash.rs、stash_lock.rs） ----
 
 /// `mark(n)`/`until(n)` 经工作目录里的文件与测试同步（都阻塞 Node 主线程）；
 /// `hook(方法, fn)` 包装 `fs` 的同步方法，`fn` 的第一个参数是原方法。
