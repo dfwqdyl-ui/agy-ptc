@@ -30,12 +30,25 @@ pub fn runtime_path() -> PathBuf {
     repo_root().join("plugin").join("bin").join("agy-ptc-runtime.cjs")
 }
 
+/// 将普通 ASCII 小写 Windows 盘符前缀（如 `e:\`、`e:/`）规范化为大写；
+/// 保留后续中文、空格与 emoji 片段，不改写 UNC 与 `\\?\` 扩展前缀。
+pub fn normalize_drive_letter(p: PathBuf) -> PathBuf {
+    let mut s = p.to_string_lossy().into_owned();
+    let b = s.as_bytes();
+    if b.len() >= 3 && b[0].is_ascii_lowercase() && b[1] == b':' && matches!(b[2], b'\\' | b'/') {
+        s[..1].make_ascii_uppercase();
+        return PathBuf::from(s);
+    }
+    p
+}
+
 /// 测试专用的临时根目录（在 target 下，E 盘），每次调用返回一个新的子目录。
 pub fn test_temp_dir(tag: &str) -> PathBuf {
     use std::sync::atomic::{AtomicU32, Ordering};
     static SEQ: AtomicU32 = AtomicU32::new(0);
     let n = SEQ.fetch_add(1, Ordering::SeqCst);
-    let d = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("{tag}-{}-{n}", std::process::id()));
+    let d = normalize_drive_letter(PathBuf::from(env!("CARGO_TARGET_TMPDIR")))
+        .join(format!("{tag}-{}-{n}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d

@@ -440,3 +440,24 @@ fn native_command_starts_the_resolved_file() {
         assert_eq!((text.trim(), is_error), ("exe", false), "{h:?}");
     }
 }
+
+#[test]
+fn normalize_drive_letter_handles_windows_boundaries() {
+    let cases = [
+        (r"e:\tmp\foo", r"E:\tmp\foo"),
+        ("e:/tmp/foo", "E:/tmp/foo"),
+        (r"E:\tmp\foo", r"E:\tmp\foo"),
+        (r"c:\工作区\中文 目录 😀\a.txt", r"C:\工作区\中文 目录 😀\a.txt"),
+        ("c:/工作区/中文 目录 😀/a.txt", "C:/工作区/中文 目录 😀/a.txt"),
+        (r"\\server\share\dir", r"\\server\share\dir"),
+        (r"\\?\e:\tmp\foo", r"\\?\e:\tmp\foo"),
+        (r"\\?\UNC\server\share", r"\\?\UNC\server\share"),
+        ("e:", "e:"),
+        ("rel/path", "rel/path"),
+        ("", ""),
+    ];
+    for (input, expected) in cases {
+        let got = common::normalize_drive_letter(PathBuf::from(input));
+        assert_eq!(got.as_os_str(), expected, "input={input:?}");
+    }
+}
