@@ -220,7 +220,7 @@ agy-ptc stats [--days <1..=3650> | --all] [--build <prefix>] [--defects] [--limi
 - **脚本错误细分**：错误热点把 `user_runtime_error` 再按 `error_subcode` 分开计数，取值为 `module_not_found`、`fs_error`、`assertion_error`、`child_process_error`、`syntax_error`、`type_error`、`reference_error`、`range_error`、`thrown_error`、`other`。只记录类别，不记录报错原文；旧记录没有这个字段，单独成一项并在文本热点中标注 `(legacy)`。
 - **总览、排队、暂存与落盘来源**（以下为 `--json` 中 `summary` 下的字段；文本报表仅在有对应数据时显示）：
   - `run_exited_calls`：`run` 工具的非零退出调用次数（文本总览同时展示占 `run` 调用的比例）。
-  - `helpers`：`queued_calls`（有命令排队的调用数）、`queued_helpers_total`（排过队的命令总数）、`peak_concurrency_max`（命令并发峰值）及 `concurrency_samples`（上报了这些数据的调用数）；`multi_concurrency_samples`、`serial_multi_calls`、`serial_multi_ratio` 统计合格多命令样本中并发槽位峰值为 `1` 的比例（注意：调低 `AGY_PTC_HELPER_CONCURRENCY` 如设为 `1` 会钳制槽位峰值，从而抬高该比例）。`single_run_passthrough` 排除超过 8 行的编排脚本与带 `stash` 埋点的调用。
+  - `helpers`：`queued_calls`（有命令排队的调用数）、`queued_helpers_total`（排过队的命令总数）、`peak_concurrency_max`（命令并发峰值）及 `concurrency_samples`（上报了这些数据的调用数）；`multi_concurrency_samples`、`serial_multi_calls`、`serial_multi_ratio` 统计合格多命令样本中并发槽位峰值为 `1` 的比例（注意：调低 `AGY_PTC_HELPER_CONCURRENCY` 如设为 `1` 会钳制槽位峰值，从而抬高该比例；槽内启动失败（`spawn_error`）也会先计入槽位峰值再从合格命令数中扣除，从而影响该比例）。`single_run_passthrough` 排除超过 8 行的编排脚本与带 `stash` 埋点的调用。
   - `stash`：成功的 `store`/`load` 写入、读取、命中、删除次数（`writes`、`reads`、`hits`、`deletes`）与命中率 `hit_rate`。
   - `output_flags.spill_sources`：触发落盘的调用按来源分为五类，合计等于 `spilled`。`run` 是 `run` 工具；`zero_helper` 是没启动任何命令的 `run_code`；`single_pass` 是只有一条命令且输出基本原样返回；`multi_pass` 是多条命令且输出基本全量拼接；其余归 `other`。
 - **退出码**：`0` 正常输出（含目录不存在或 0 有效记录）；`1` 统计目录或匹配月文件不可读/触发本机路径安全拦截；`2` 参数非法、越界、重复或冲突。

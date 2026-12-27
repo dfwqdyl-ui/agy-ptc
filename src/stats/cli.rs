@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use serde_json::{Map, Value, json};
 
-use super::build_meta::is_valid_build_id;
+use super::build_meta::{MAX_BUILD_ID_BYTES, is_valid_build_id};
 use super::metrics::{CoreMetrics, CoreMetricsAccumulator};
 use super::path::{DirReadState, open_file_safe_read, validate_stats_dir_for_read};
 use super::record::{Blame, CallRecord, Confidence, ErrorSubcode, MAX_READ_LINE_BYTES, Tool, normalize_exe};
@@ -73,7 +73,7 @@ impl QueryOpts {
                     let val = iter.next().ok_or_else(|| "参数 --build 缺少前缀".to_string())?;
                     if val.starts_with('-') || !is_valid_build_id(&val) {
                         return Err(format!(
-                            "--build 前缀不合法（须为 1..=64 字节且不以 '-' 开头的 ASCII 构建标识字符）：{val}"
+                            "--build 前缀不合法（须为 1..={MAX_BUILD_ID_BYTES} 字节且不以 '-' 开头的 ASCII 构建标识字符）：{val}"
                         ));
                     }
                     build = Some(val);

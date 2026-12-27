@@ -531,18 +531,18 @@ impl CallRecord {
         self.unclean || self.spill_failed || self.job_release_failed || self.pump_io_error
     }
 
+    fn has_only_unclean_flag(&self) -> bool {
+        self.unclean && !self.spill_failed && !self.job_release_failed && !self.pump_io_error
+    }
+
     /// 是否只是"正常完成但有单条命令超时"：默认文本摘录据此降噪，`--defects` 与 JSON 视图不受影响。
     pub fn is_ok_only_unclean(&self) -> bool {
-        self.blame == Blame::Ok && self.unclean && !self.spill_failed && !self.job_release_failed && !self.pump_io_error
+        self.blame == Blame::Ok && self.has_only_unclean_flag()
     }
 
     /// 是否只是“调用方代码/参数错且顺带发生过单条子命令超时”：非插件/环境缺陷，默认文本摘录降噪。
     pub fn is_caller_only_unclean(&self) -> bool {
-        matches!(self.blame, Blame::CallerCodeError | Blame::CallerMisuse)
-            && self.unclean
-            && !self.spill_failed
-            && !self.job_release_failed
-            && !self.pump_io_error
+        matches!(self.blame, Blame::CallerCodeError | Blame::CallerMisuse) && self.has_only_unclean_flag()
     }
 
     /// 显式开启调试开关后，是否满足上下文捕获条件（非 `ok` 或带辅助异常标志）。
