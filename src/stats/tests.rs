@@ -498,6 +498,32 @@ fn normalize_exe_strips_drive_paths_suffixes_and_enforces_whitelist() {
         "ruff",
         "mypy",
         "clippy",
+        "agy",
+        "codex",
+        "claude",
+        "wrangler",
+        "cf",
+        "deno",
+        "esbuild",
+        "vite",
+        "tsx",
+        "playwright",
+        "jq",
+        "sqlite3",
+        "ffmpeg",
+        "ssh",
+        "scp",
+        "wsl",
+        "adb",
+        "where",
+        "tasklist",
+        "robocopy",
+        "winget",
+        "scoop",
+        "clang",
+        "gcc",
+        "ninja",
+        "zig",
     ];
     for name in whitelist {
         assert_eq!(normalize_exe(name), name, "whitelist entry {name} must match");
@@ -1178,7 +1204,15 @@ fn summary_reports_concurrency_and_stash_only_from_real_samples() {
     };
     let concurrency = |v: &serde_json::Value| {
         let h = &v["summary"]["helpers"];
-        json!([h["concurrency_samples"], h["queued_calls"], h["queued_helpers_total"], h["peak_concurrency_max"]])
+        json!([
+            h["concurrency_samples"],
+            h["queued_calls"],
+            h["queued_helpers_total"],
+            h["peak_concurrency_max"],
+            h["multi_concurrency_samples"],
+            h["serial_multi_calls"],
+            h["serial_multi_ratio"],
+        ])
     };
     const LINES: [&str; 3] = ["子命令并发（样本=", "会话暂存 stash（样本=", "落盘来源："];
 
@@ -1186,7 +1220,7 @@ fn summary_reports_concurrency_and_stash_only_from_real_samples() {
     let old = [gauge(json!(null), json!(null)), gauge(json!(5), json!(null)), gauge(json!(null), json!(7))];
     let v = json_of(&old, &["--json"]);
     assert_eq!(v["summary"]["helpers"]["samples"], 3);
-    assert_eq!(concurrency(&v), json!([0, 0, 0, null]));
+    assert_eq!(concurrency(&v), json!([0, 0, 0, null, 0, 0, null]));
     assert_eq!(
         v["summary"]["stash"],
         json!({"samples": 0, "writes": 0, "reads": 0, "hits": 0, "deletes": 0, "hit_rate": null})
@@ -1194,9 +1228,9 @@ fn summary_reports_concurrency_and_stash_only_from_real_samples() {
     let text = text_of(&old, &[]);
     assert!(LINES.iter().all(|l| !text.contains(l)), "{text}");
 
-    // 上报 0 是真实样本，峰值 0 不是 null
+    // 上报 0 是真实样本，峰值 0 不是 null；单命令不入多命令串行样本
     let zero = json_of(&[gauge(json!(0), json!(0))], &["--json"]);
-    assert_eq!(concurrency(&zero), json!([1, 0, 0, 0]));
+    assert_eq!(concurrency(&zero), json!([1, 0, 0, 0, 0, 0, null]));
 
     // 只写不读：命中率没有分母
     let write_only = json_of(&[json!({"stash": {"writes": 2, "reads": 0, "hits": 0, "deletes": 1}})], &["--json"]);
@@ -1214,19 +1248,75 @@ fn summary_reports_concurrency_and_stash_only_from_real_samples() {
         json!({"spilled": true, "helpers": helpers_json(0, 0)}),
     ];
     let v = json_of(&mixed, &["--json"]);
-    assert_eq!(concurrency(&v), json!([3, 2, 7, 8]));
+    assert_eq!(concurrency(&v), json!([3, 2, 7, 8, 0, 0, null]));
     assert_eq!(
         v["summary"]["stash"],
         json!({"samples": 2, "writes": 1, "reads": 3, "hits": 2, "deletes": 3, "hit_rate": 0.6667})
     );
     let text = text_of(&mixed, &[]);
     for line in [
-        "子命令并发（样本=3）：有排队的调用=2，排队子命令=7，峰值并发=8",
+        "子命令并发（样本=3）：有排队的调用=2，排队子命令=7，峰值并发=8\n",
         "会话暂存 stash（样本=2）：writes=1, reads=3, hits=2, deletes=3（命中率=66.7%）",
         "落盘来源：run=0, zero_helper=1, single_pass=0, multi_pass=0, other=0",
     ] {
         assert!(text.contains(line), "missing {line:?}:\n{text}");
     }
+    assert!(!text.contains("多命令串行="), "multi_samples == 0 时子命令并发文本格式应零变化:\n{text}");
+
+    // 多命令单槽峰值样本边界：扣除 spawn_error、peak == 0 排除、槽内启动失败峰值=2 反例、非 ok 排除与不变量
+    let multi_gauge = |n: u64, spawn_error: u64, queued: u64, peak: u64, outcome: &str| {
+        let mut h = helpers_json(n, 100);
+        h["spawn_error"] = json!(spawn_error);
+        h["queued"] = json!(queued);
+        h["peak_concurrency"] = json!(peak);
+        let blame = if outcome == "failed" { "caller_code_error" } else { "ok" };
+        json!({ "outcome": outcome, "blame": blame, "helpers": h })
+    };
+    let multi_cases = [
+        // 合格串行（completed，2 - 0 >= 2，peak = 1）
+        multi_gauge(2, 0, 0, 1, "completed"),
+        // 合格串行（exited，3 - 1 >= 2，peak = 1）
+        multi_gauge(3, 1, 0, 1, "exited"),
+        // 合格并发（槽内启动失败反例：3 - 1 >= 2，peak = 2 不算串行）
+        multi_gauge(3, 1, 1, 2, "completed"),
+        // 排除：peak == 0
+        multi_gauge(2, 0, 0, 0, "completed"),
+        // 排除：扣除 spawn_error 后 2 - 1 = 1 < 2
+        multi_gauge(2, 1, 0, 1, "completed"),
+        // 排除：非 ok outcome（failed）
+        multi_gauge(4, 0, 0, 1, "failed"),
+    ];
+    let mv = json_of(&multi_cases, &["--json"]);
+    assert_eq!(concurrency(&mv), json!([6, 1, 1, 2, 3, 2, 0.6667]));
+    let mh = &mv["summary"]["helpers"];
+    let serial = mh["serial_multi_calls"].as_u64().unwrap();
+    let multi_s = mh["multi_concurrency_samples"].as_u64().unwrap();
+    let multi_h = mh["multi_helper"].as_u64().unwrap();
+    let conc_s = mh["concurrency_samples"].as_u64().unwrap();
+    assert!(serial <= multi_s && multi_s <= multi_h.min(conc_s), "invariant violated: {mh}");
+    let mtext = text_of(&multi_cases, &[]);
+    assert!(
+        mtext.contains("子命令并发（样本=6）：有排队的调用=1，排队子命令=1，峰值并发=2 | 多命令串行=2/3（66.7%）\n"),
+        "{mtext}"
+    );
+    assert_eq!(mv["summary"]["run_exited_calls"], 0);
+    assert!(!mtext.contains("run 非零退出"), "run_calls == 0 时不得输出 run 非零退出后缀:\n{mtext}");
+
+    // run 非零退出汇总：仅统计 tool=run && outcome=exited（排除 run_code exited），百分比分母为 run_calls
+    let run_exit_cases = [
+        json!({"tool": "run", "outcome": "exited", "blame": "ok", "exe": "rg"}),
+        json!({"tool": "run", "outcome": "completed", "blame": "ok", "exe": "git"}),
+        json!({"tool": "run", "outcome": "failed", "blame": "env_setup", "error_code": "cmd_not_found", "exe": "other"}),
+        json!({"tool": "run_code", "outcome": "exited", "blame": "ok"}),
+    ];
+    let rv = json_of(&run_exit_cases, &["--json"]);
+    assert_eq!(rv["summary"]["run_calls"], 3);
+    assert_eq!(rv["summary"]["run_exited_calls"], 1);
+    let rtext = text_of(&run_exit_cases, &[]);
+    assert!(
+        rtext.contains("  总调用：4（run_code=1, run=3, unknown=0） | 正常率：75.0% | run 非零退出：1（33.3%）\n"),
+        "{rtext}"
+    );
 }
 
 /// `top_errors` 按 `(blame, error_code, error_subcode)` 拆桶后再截断；旧的无子码记录独立成桶且不带子码键。
@@ -1267,7 +1357,7 @@ fn top_errors_split_user_runtime_error_by_subcode_before_limit() {
     let text = text_of(&records, &[]);
     for line in [
         "    - caller_code_error / user_runtime_error (type_error): 3\n",
-        "    - caller_code_error / user_runtime_error: 2\n",
+        "    - caller_code_error / user_runtime_error (legacy): 2\n",
         "    - caller_code_error / user_runtime_error (fs_error): 2\n",
         "    - caller_misuse / js_syntax_error: 2\n",
     ] {
@@ -1283,7 +1373,16 @@ fn default_excerpt_hides_ok_only_unclean_and_other_views_keep_them() {
         text[text.find("【4.").expect("section 4")..].to_string()
     };
     let hint = |n: usize| format!("  另含 {n} 条仅带 unclean 标志的 ok 记录（使用 --defects 查看完整明细）\n");
+    let caller_hint =
+        |n: usize| format!("  另含 {n} 条仅带 unclean 标志的调用方错误记录（使用 --defects 查看完整明细）\n");
     let noise = json!({"unclean": true});
+    let caller_code_noise = json!({
+        "unclean": true, "outcome": "failed", "blame": "caller_code_error",
+        "error_code": "user_runtime_error", "error_subcode": "thrown_error"
+    });
+    let caller_misuse_noise = json!({
+        "unclean": true, "outcome": "invalid_params", "blame": "caller_misuse", "error_code": "invalid_params"
+    });
     let defect = json!({"outcome": "failed", "blame": "env_setup", "error_code": "pwsh_not_found"});
 
     // 0 条真实缺陷 + N 条噪音：仍说明"无"，并给提示
@@ -1291,48 +1390,75 @@ fn default_excerpt_hides_ok_only_unclean_and_other_views_keep_them() {
     assert!(s.contains("无近期疑似插件/环境问题记录") && s.ends_with(&hint(3)), "{s}");
     assert!(!s.contains("aux=unclean"), "{s}");
 
+    // 仅调用方错误噪音：只输出调用方错误提示行，不输出 ok 提示行
+    let s = section(&[caller_code_noise.clone(), caller_misuse_noise.clone()], &[]);
+    assert!(s.contains("无近期疑似插件/环境问题记录") && s.ends_with(&caller_hint(2)), "{s}");
+    assert!(!s.contains("标志的 ok 记录"), "{s}");
+
     // 没有噪音就没有提示
     let s = section(std::slice::from_ref(&defect), &[]);
     assert!(s.contains("共 1 条，展示最近 1 条") && !s.contains("另含"), "{s}");
 
-    // 只隐藏纯 ok + unclean：带其他辅助标志的 ok、非 ok 的 unclean 都保留
+    // 只隐藏纯 ok + unclean 与纯 caller + unclean：带其他辅助标志的 ok/caller、非 ok/caller 的 unclean 都保留
     let kept = [
         json!({"unclean": true, "spill_failed": true}),
         json!({"unclean": true, "job_release_failed": true}),
         json!({"unclean": true, "pump_io_error": true}),
         json!({"spill_failed": true}),
         json!({"unclean": true, "outcome": "timeout", "blame": "workload_limit", "error_code": "timeout"}),
+        json!({
+            "unclean": true, "spill_failed": true, "outcome": "failed", "blame": "caller_code_error",
+            "error_code": "user_runtime_error", "error_subcode": "fs_error"
+        }),
         defect.clone(),
     ];
     let mut records = kept.to_vec();
     records.push(noise.clone());
+    records.push(caller_code_noise.clone());
+    records.push(caller_misuse_noise.clone());
     let s = section(&records, &[]);
-    assert!(s.contains("共 6 条，展示最近 6 条") && s.ends_with(&hint(1)), "{s}");
-    assert_eq!(s.matches("\n  - ").count(), 6, "{s}");
-    assert!(!s.contains("[ok_unclean]"), "{s}");
+    assert!(s.contains("共 7 条，展示最近 7 条") && s.ends_with(&format!("{}{}", hint(1), caller_hint(2))), "{s}");
+    assert_eq!(s.matches("\n  - ").count(), 7, "{s}");
+    assert!(s.contains("caller_code_error | user_runtime_error (fs_error) | aux=unclean,spill_failed\n"), "{s}");
+    assert!(!s.contains("[ok_unclean]") && !s.contains("[caller_unclean]"), "{s}");
     let s = section(&records, &["--defects"]);
-    assert!(s.contains("共 7 条，展示前 7 条") && !s.contains("另含"), "{s}");
+    assert!(s.contains("共 10 条，展示前 10 条") && !s.contains("另含"), "{s}");
     assert_eq!(s.matches("[ok_unclean]").count(), 1, "{s}");
+    assert_eq!(s.matches("[caller_unclean]").count(), 2, "{s}");
     assert!(s.contains("| ok [ok_unclean] | - | aux=unclean\n"), "{s}");
+    assert!(
+        s.contains("| caller_code_error [caller_unclean] | user_runtime_error (thrown_error) | aux=unclean\n"),
+        "{s}"
+    );
+    assert!(s.contains("| caller_misuse [caller_unclean] | invalid_params | aux=unclean\n"), "{s}");
 
-    // 先过滤再截断：12 条较新的噪音不得挤掉 11 条较早的真实缺陷
+    // 先过滤再截断：较新的 ok 与 caller 噪音合起来超过 10 条，不得挤掉 11 条较早的真实缺陷
     let mut records = vec![defect; 11];
-    records.extend(vec![noise; 12]);
+    records.extend(vec![noise; 6]);
+    records.extend(vec![caller_code_noise; 6]);
     for (args, shown) in [(&[][..], 10), (&["--limit", "4"][..], 4)] {
         let s = section(&records, args);
-        assert!(s.contains(&format!("共 11 条，展示最近 {shown} 条")) && s.ends_with(&hint(12)), "{s}");
+        assert!(
+            s.contains(&format!("共 11 条，展示最近 {shown} 条"))
+                && s.ends_with(&format!("{}{}", hint(6), caller_hint(6))),
+            "{s}"
+        );
         assert_eq!(s.matches("pwsh_not_found").count(), shown, "{s}");
     }
-    assert_eq!(section(&records, &["--defects", "--limit", "15"]).matches("[ok_unclean]").count(), 12);
-    // JSON 不过滤：同秒按 seq 倒序，先看到全部噪音；上限分别为 min(limit, 10) 与 limit
-    for (args, ok, total) in [(&["--json"][..], 10, 10), (&["--json", "--defects", "--limit", "20"][..], 12, 20)] {
+    let def_s = section(&records, &["--defects", "--limit", "15"]);
+    assert_eq!(def_s.matches("[caller_unclean]").count(), 6);
+    assert_eq!(def_s.matches("[ok_unclean]").count(), 6);
+    // JSON 不过滤：同秒按 seq 倒序，先看到 6 条 caller_code_error(带 error_subcode) 再 6 条 ok；上限分别为 min(limit, 10) 与 limit
+    for (args, total) in [(&["--json"][..], 10), (&["--json", "--defects", "--limit", "20"][..], 20)] {
         let v = json_of(&records, args);
-        let blames: Vec<&str> = v["defects"].as_array().unwrap().iter().map(|d| d["blame"].as_str().unwrap()).collect();
-        assert_eq!(blames.len(), total, "{args:?}");
-        assert!(
-            blames[..ok].iter().all(|b| *b == "ok") && blames[ok..].iter().all(|b| *b == "env_setup"),
-            "{blames:?}"
-        );
-        assert!(!v.to_string().contains("ok_unclean"), "JSON 契约不带文本标注");
+        let defs = v["defects"].as_array().unwrap();
+        assert_eq!(defs.len(), total, "{args:?}");
+        assert!(defs[..6].iter().all(|d| d["blame"] == "caller_code_error" && d["error_subcode"] == "thrown_error"));
+        assert!(defs[6..total.min(12)].iter().all(|d| d["blame"] == "ok" && d.get("error_subcode").is_none()));
+        if total > 12 {
+            assert!(defs[12..].iter().all(|d| d["blame"] == "env_setup" && d.get("error_subcode").is_none()));
+        }
+        let s = v.to_string();
+        assert!(!s.contains("ok_unclean") && !s.contains("caller_unclean"), "JSON 契约不带文本标注");
     }
 }

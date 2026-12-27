@@ -32,6 +32,7 @@ fn assert_frozen_json_shape(v: &Value) {
         "total_calls",
         "run_code_calls",
         "run_calls",
+        "run_exited_calls",
         "unknown_calls",
         "ok_rate",
         "helpers",
@@ -41,6 +42,9 @@ fn assert_frozen_json_shape(v: &Value) {
         "latency_ms",
     ] {
         assert!(v["summary"].get(k).is_some(), "missing summary.{k}: {v}");
+    }
+    for k in ["multi_concurrency_samples", "serial_multi_calls", "serial_multi_ratio"] {
+        assert!(v["summary"]["helpers"].get(k).is_some(), "missing summary.helpers.{k}: {v}");
     }
     for k in [
         "ok",
@@ -314,6 +318,7 @@ fn stats_cli_full_four_section_report_and_frozen_json_contract() {
         "confirmed=1, suspect=0",
         "unclean=2, spill_failed=1, job_release_failed=1, pump_io_error=1, clamped=1",
         "env_setup / pwsh_not_found: 9",
+        "caller_code_error / user_runtime_error (legacy): 1",
         "git: 10",
         "共 11 条，展示最近 10 条（使用 --defects 查看完整列表）",
         "另含 1 条仅带 unclean 标志的 ok 记录（使用 --defects 查看完整明细）",
@@ -388,6 +393,7 @@ fn stats_cli_full_four_section_report_and_frozen_json_contract() {
         StatsCmd::new().stats_dir(&zero_dir).env("AGY_PTC_TEST_STATS_NOW_FILE", now_file.to_string_lossy()).run();
     assert_eq!(z_txt.code, 0, "stderr={}", z_txt.stderr);
     assert!(z_txt.stdout.contains("returned=11 B / raw=0 B（比例=-，样本=1）"), "{}", z_txt.stdout);
+    assert!(!z_txt.stdout.contains("run 非零退出"), "run_calls == 0 must omit run_exited suffix:\n{}", z_txt.stdout);
     let z_json: Value = serde_json::from_str(
         &StatsCmd::new()
             .stats_dir(&zero_dir)
@@ -399,6 +405,167 @@ fn stats_cli_full_four_section_report_and_frozen_json_contract() {
     .expect("valid zero json");
     assert_frozen_json_shape(&z_json);
     assert!(z_json["summary"]["render_bytes"]["ratio"].is_null());
+    assert_eq!(z_json["summary"]["run_exited_calls"], 0);
+
+    // 5. run 非零退出（tool=run && outcome=exited）：仅计 run，百分比分母为 run_calls
+    let run_exit_dir = root.join("run-exited");
+    fs::create_dir_all(&run_exit_dir).unwrap();
+    let run_exit_lines = [
+        json!({"v":1,"ts":"2026-12-13T17:10:00Z","build":"0.2.0","tool":"run","outcome":"exited","blame":"ok","total_ms":12,"exe":"rg"}),
+        json!({"v":1,"ts":"2026-12-13T17:10:01Z","build":"0.2.0","tool":"run","outcome":"completed","blame":"ok","total_ms":10,"exe":"git"}),
+        json!({"v":1,"ts":"2026-12-13T17:10:02Z","build":"0.2.0","tool":"run_code","outcome":"exited","blame":"ok","total_ms":15}),
+    ];
+    let run_exit_body =
+        run_exit_lines.iter().map(|v| serde_json::to_string(v).unwrap()).collect::<Vec<_>>().join("\n") + "\n";
+    fs::write(run_exit_dir.join("calls-2026-12.jsonl"), run_exit_body).unwrap();
+    let re_txt =
+        StatsCmd::new().stats_dir(&run_exit_dir).env("AGY_PTC_TEST_STATS_NOW_FILE", now_file.to_string_lossy()).run();
+    assert_eq!(re_txt.code, 0, "stderr={}", re_txt.stderr);
+    assert!(
+        re_txt
+            .stdout
+            .contains("  总调用：3（run_code=1, run=2, unknown=0） | 正常率：100.0% | run 非零退出：1（50.0%）\n"),
+        "{}",
+        re_txt.stdout
+    );
+    let re_json: Value = serde_json::from_str(
+        &StatsCmd::new()
+            .stats_dir(&run_exit_dir)
+            .env("AGY_PTC_TEST_STATS_NOW_FILE", now_file.to_string_lossy())
+            .arg("--json")
+            .run()
+            .stdout,
+    )
+    .expect("valid run-exited json");
+    assert_frozen_json_shape(&re_json);
+    assert_eq!(re_json["summary"]["run_calls"], 2);
+    assert_eq!(re_json["summary"]["run_exited_calls"], 1);
+
+    // 6. top_errors (legacy)、缺陷 error_subcode 透出/省略、caller_only_unclean 先过滤再截断、双噪音独立两行与两种 JSON 视图
+    let noise_dir = root.join("caller-unclean-and-subcode");
+    fs::create_dir_all(&noise_dir).unwrap();
+    let mut n_lines: Vec<String> = Vec::new();
+    // 11 条较早真实 env_setup 缺陷
+    for i in 0..11u64 {
+        n_lines.push(
+            serde_json::to_string(&json!({
+                "v":1,"ts":format!("2026-12-13T16:00:{i:02}Z"),"build":"0.2.0","tool":"run","outcome":"failed",
+                "blame":"env_setup","error_code":"pwsh_not_found","stage":"spawn","total_ms":20,"exe":"git"
+            }))
+            .unwrap(),
+        );
+    }
+    // 1 条带 spill_failed 的 caller_code_error（非纯 unclean，须保留在默认第 4 节；无 error_subcode -> top_errors 标 (legacy)）
+    n_lines.push(
+        serde_json::to_string(&json!({
+            "v":1,"ts":"2026-12-13T16:01:00Z","build":"0.2.0","tool":"run_code","outcome":"failed",
+            "blame":"caller_code_error","error_code":"user_runtime_error","stage":"runtime_exec",
+            "total_ms":30,"unclean":true,"spill_failed":true
+        }))
+        .unwrap(),
+    );
+    // 2 条较新 ok + only unclean
+    for i in 0..2u64 {
+        n_lines.push(
+            serde_json::to_string(&json!({
+                "v":1,"ts":format!("2026-12-13T16:02:{i:02}Z"),"build":"0.2.0","tool":"run_code","outcome":"completed",
+                "blame":"ok","total_ms":40,"unclean":true
+            }))
+            .unwrap(),
+        );
+    }
+    // 10 条最新 caller_code_error + only unclean（带 error_subcode=thrown_error）+ 1 条 caller_misuse + only unclean（无子码）
+    for i in 0..10u64 {
+        n_lines.push(
+            serde_json::to_string(&json!({
+                "v":1,"ts":format!("2026-12-13T16:03:{i:02}Z"),"build":"0.2.0","tool":"run_code","outcome":"failed",
+                "blame":"caller_code_error","error_code":"user_runtime_error","error_subcode":"thrown_error",
+                "stage":"runtime_exec","total_ms":50,"unclean":true
+            }))
+            .unwrap(),
+        );
+    }
+    n_lines.push(
+        serde_json::to_string(&json!({
+            "v":1,"ts":"2026-12-13T16:03:59Z","build":"0.2.0","tool":"run_code","outcome":"invalid_params",
+            "blame":"caller_misuse","error_code":"invalid_params","stage":"mcp_parse","total_ms":5,"unclean":true
+        }))
+        .unwrap(),
+    );
+    fs::write(noise_dir.join("calls-2026-12.jsonl"), n_lines.join("\n") + "\n").unwrap();
+
+    // 默认文本：先滤 2 条 ok 与 11 条 caller 噪音再按 min(limit, 10) 截断（12 条真实缺陷展示 10 条），节末独立两行
+    let n_def_txt = StatsCmd::new()
+        .stats_dir(&noise_dir)
+        .env("AGY_PTC_TEST_STATS_NOW_FILE", now_file.to_string_lossy())
+        .args(["--all", "--limit", "20"])
+        .run();
+    assert_eq!(n_def_txt.code, 0, "stderr={}", n_def_txt.stderr);
+    for needle in [
+        "    - caller_code_error / user_runtime_error (thrown_error): 10\n",
+        "    - caller_code_error / user_runtime_error (legacy): 1\n",
+        "  共 12 条，展示最近 10 条（使用 --defects 查看完整列表）：\n",
+        "| caller_code_error | user_runtime_error | stage=runtime_exec | aux=unclean,spill_failed\n",
+        "  另含 2 条仅带 unclean 标志的 ok 记录（使用 --defects 查看完整明细）\n  另含 11 条仅带 unclean 标志的调用方错误记录（使用 --defects 查看完整明细）\n",
+    ] {
+        assert!(n_def_txt.stdout.contains(needle), "missing {needle:?} in:\n{}", n_def_txt.stdout);
+    }
+    assert!(!n_def_txt.stdout.contains("[ok_unclean]") && !n_def_txt.stdout.contains("[caller_unclean]"));
+
+    // --defects 文本：展示全部 25 条，标注 [caller_unclean] 与 [ok_unclean]，并渲染 error_subcode
+    let n_all_txt = StatsCmd::new()
+        .stats_dir(&noise_dir)
+        .env("AGY_PTC_TEST_STATS_NOW_FILE", now_file.to_string_lossy())
+        .args(["--all", "--defects", "--limit", "30"])
+        .run();
+    assert_eq!(n_all_txt.code, 0, "stderr={}", n_all_txt.stderr);
+    assert!(n_all_txt.stdout.contains("缺陷明细（--defects，共 25 条，展示前 25 条）"), "{}", n_all_txt.stdout);
+    assert!(n_all_txt.stdout.contains(
+        "| caller_code_error [caller_unclean] | user_runtime_error (thrown_error) | stage=runtime_exec | aux=unclean\n"
+    ));
+    assert!(
+        n_all_txt
+            .stdout
+            .contains("| caller_misuse [caller_unclean] | invalid_params | stage=mcp_parse | aux=unclean\n")
+    );
+    assert!(n_all_txt.stdout.contains("| ok [ok_unclean] | - | aux=unclean\n"));
+    assert!(!n_all_txt.stdout.contains("另含"));
+
+    // 默认 --json（上限 min(limit, 10)）与 --json --defects（上限 limit）：不过滤、不带文本标注、按需输出/省略 error_subcode
+    let n_json_def: Value = serde_json::from_str(
+        &StatsCmd::new()
+            .stats_dir(&noise_dir)
+            .env("AGY_PTC_TEST_STATS_NOW_FILE", now_file.to_string_lossy())
+            .args(["--all", "--limit", "20", "--json"])
+            .run()
+            .stdout,
+    )
+    .expect("valid default noise json");
+    assert_frozen_json_shape(&n_json_def);
+    let defs10 = n_json_def["defects"].as_array().unwrap();
+    assert_eq!(defs10.len(), 10);
+    assert_eq!(defs10[0]["blame"], "caller_misuse");
+    assert!(defs10[0].get("error_subcode").is_none());
+    assert_eq!(defs10[1]["blame"], "caller_code_error");
+    assert_eq!(defs10[1]["error_subcode"], "thrown_error");
+    // top_errors 中旧版 user_runtime_error 省略 error_subcode 键
+    let top_errs = n_json_def["top_errors"].as_array().unwrap();
+    let legacy_err = top_errs.iter().find(|e| e["error_code"] == "user_runtime_error" && e["count"] == 1).unwrap();
+    assert!(legacy_err.get("error_subcode").is_none(), "legacy top_errors entry must omit error_subcode: {legacy_err}");
+    assert!(!n_json_def.to_string().contains("caller_unclean") && !n_json_def.to_string().contains("ok_unclean"));
+
+    let n_json_all: Value = serde_json::from_str(
+        &StatsCmd::new()
+            .stats_dir(&noise_dir)
+            .env("AGY_PTC_TEST_STATS_NOW_FILE", now_file.to_string_lossy())
+            .args(["--all", "--defects", "--limit", "20", "--json"])
+            .run()
+            .stdout,
+    )
+    .expect("valid defects noise json");
+    assert_frozen_json_shape(&n_json_all);
+    assert_eq!(n_json_all["defects"].as_array().unwrap().len(), 20);
+    assert!(!n_json_all.to_string().contains("caller_unclean") && !n_json_all.to_string().contains("ok_unclean"));
 }
 
 /// 独立同机性能对照验收（不改 `tests/accept_perf.rs` 与 `perf/baseline.json`）：
@@ -723,9 +890,144 @@ fn stats_cli_structured_helpers_and_passthrough_boundaries() {
     assert_eq!(h["p50_per_run_code"], 1);
     assert_eq!(h["active_p50_per_run_code"], 2);
 
-    // 单命令疑似透传：仅精确 85% 与 exited 115% 共 2 条，占比 2/21 = 0.0952
+    // 单命令疑似透传：仅精确 85% 与 exited 115% 共 2 条（缺失 code_lines 保持向后兼容），占比 2/21 = 0.0952
     assert_eq!(h["single_run_passthrough"], 2);
     assert_eq!(h["single_run_passthrough_ratio"], 0.0952);
+
+    // 单命令疑似透传口径校准：code_lines <= 8 且无 stash 埋点才计入；带 stash 落盘记录仍独立归入 spill_sources.single_pass
+    let cal_dir = root.join("passthrough-calibration");
+    fs::create_dir_all(&cal_dir).unwrap();
+    let cal_lines = [
+        // 1. code_lines = 8（边界内，计入）
+        json!({
+            "v":1,"ts":"2026-12-13T10:10:00Z","build":"0.2.0","tool":"run_code","outcome":"completed","blame":"ok",
+            "total_ms":10,"raw_bytes":1000,"returned_bytes":1000,"code_lines":8,
+            "helpers":{"run":1,"pwsh":0,"bash":0,"non_zero":0,"spawn_error":0,"timed_out":0,"truncated":0,"helper_bytes":1000}
+        }),
+        // 2. code_lines = 9（超出 8 行阈值，排除）
+        json!({
+            "v":1,"ts":"2026-12-13T10:10:01Z","build":"0.2.0","tool":"run_code","outcome":"completed","blame":"ok",
+            "total_ms":10,"raw_bytes":1000,"returned_bytes":1000,"code_lines":9,
+            "helpers":{"run":1,"pwsh":0,"bash":0,"non_zero":0,"spawn_error":0,"timed_out":0,"truncated":0,"helper_bytes":1000}
+        }),
+        // 3. code_lines = 2 但带 stash 埋点且落盘：排除出 single_run_passthrough，仍计入 spill_sources.single_pass
+        json!({
+            "v":1,"ts":"2026-12-13T10:10:02Z","build":"0.2.0","tool":"run_code","outcome":"completed","blame":"ok",
+            "total_ms":10,"raw_bytes":10000,"returned_bytes":2000,"spilled":true,"code_lines":2,
+            "stash":{"writes":1,"reads":0,"hits":0,"deletes":0},
+            "helpers":{"run":1,"pwsh":0,"bash":0,"non_zero":0,"spawn_error":0,"timed_out":0,"truncated":0,"helper_bytes":10000}
+        }),
+        // 4. 缺失 code_lines（旧记录/夹具兼容，计入）
+        json!({
+            "v":1,"ts":"2026-12-13T10:10:03Z","build":"0.2.0","tool":"run_code","outcome":"completed","blame":"ok",
+            "total_ms":10,"raw_bytes":1000,"returned_bytes":1000,
+            "helpers":{"run":1,"pwsh":0,"bash":0,"non_zero":0,"spawn_error":0,"timed_out":0,"truncated":0,"helper_bytes":1000}
+        }),
+    ];
+    let cal_body = cal_lines.iter().map(|v| serde_json::to_string(v).unwrap()).collect::<Vec<_>>().join("\n") + "\n";
+    fs::write(cal_dir.join("calls-2026-12.jsonl"), cal_body).unwrap();
+
+    let cal_out = StatsCmd::new().stats_dir(&cal_dir).args(["--all", "--json"]).run();
+    assert_eq!(cal_out.code, 0, "stderr={}", cal_out.stderr);
+    let cv: Value = serde_json::from_str(&cal_out.stdout).expect("valid calibration json");
+    assert_frozen_json_shape(&cv);
+    assert_eq!(cv["summary"]["helpers"]["ok_samples"], 4);
+    assert_eq!(cv["summary"]["helpers"]["single_run_passthrough"], 2);
+    assert_eq!(cv["summary"]["helpers"]["single_run_passthrough_ratio"], 0.5);
+    assert_eq!(cv["summary"]["output_flags"]["spilled"], 1);
+    assert_eq!(cv["summary"]["output_flags"]["spill_sources"]["single_pass"], 1);
+
+    // 多命令单槽峰值比例黑盒边界：含 peak == 0、spawn_error 扣除、槽内启动失败峰值=2 反例、不变量与零样本为 null
+    let conc_dir = root.join("multi-concurrency-serial");
+    fs::create_dir_all(&conc_dir).unwrap();
+    let conc_lines = [
+        // 1. 合格多命令串行（completed，run=2, peak=1）
+        json!({
+            "v":1,"ts":"2026-12-13T10:20:00Z","build":"0.2.0","tool":"run_code","outcome":"completed","blame":"ok",
+            "total_ms":50,"helpers":{"run":2,"pwsh":0,"bash":0,"non_zero":0,"spawn_error":0,"timed_out":0,"truncated":0,"helper_bytes":200,"queued":0,"peak_concurrency":1}
+        }),
+        // 2. 合格多命令串行（exited，run=2+pwsh=1, spawn_error=1 => 有效 2，peak=1）
+        json!({
+            "v":1,"ts":"2026-12-13T10:20:01Z","build":"0.2.0","tool":"run_code","outcome":"exited","blame":"ok",
+            "total_ms":60,"helpers":{"run":2,"pwsh":1,"bash":0,"non_zero":1,"spawn_error":1,"timed_out":0,"truncated":0,"helper_bytes":200,"queued":0,"peak_concurrency":1}
+        }),
+        // 3. 槽内启动失败反例（run=3, spawn_error=1 => 有效 2，peak=2 => 合格并发，不算串行）
+        json!({
+            "v":1,"ts":"2026-12-13T10:20:02Z","build":"0.2.0","tool":"run_code","outcome":"completed","blame":"ok",
+            "total_ms":40,"helpers":{"run":3,"pwsh":0,"bash":0,"non_zero":0,"spawn_error":1,"timed_out":0,"truncated":0,"helper_bytes":300,"queued":1,"peak_concurrency":2}
+        }),
+        // 4. peak == 0 排除出 multi_concurrency_samples（仍计入 concurrency_samples 与 multi_helper）
+        json!({
+            "v":1,"ts":"2026-12-13T10:20:03Z","build":"0.2.0","tool":"run_code","outcome":"completed","blame":"ok",
+            "total_ms":10,"helpers":{"run":2,"pwsh":0,"bash":0,"non_zero":0,"spawn_error":0,"timed_out":0,"truncated":0,"helper_bytes":100,"queued":0,"peak_concurrency":0}
+        }),
+        // 5. spawn_error 扣除后仅剩 1 条子命令（2 - 1 < 2），排除
+        json!({
+            "v":1,"ts":"2026-12-13T10:20:04Z","build":"0.2.0","tool":"run_code","outcome":"completed","blame":"ok",
+            "total_ms":15,"helpers":{"run":2,"pwsh":0,"bash":0,"non_zero":0,"spawn_error":1,"timed_out":0,"truncated":0,"helper_bytes":100,"queued":0,"peak_concurrency":1}
+        }),
+        // 6. 非 ok outcome（failed）排除
+        json!({
+            "v":1,"ts":"2026-12-13T10:20:05Z","build":"0.2.0","tool":"run_code","outcome":"failed","blame":"caller_code_error",
+            "error_code":"user_runtime_error","total_ms":20,"helpers":{"run":3,"pwsh":0,"bash":0,"non_zero":0,"spawn_error":0,"timed_out":0,"truncated":0,"helper_bytes":100,"queued":0,"peak_concurrency":1}
+        }),
+        // 7. 缺 queued 字段，排除出 concurrency_samples 与 multi_concurrency_samples
+        json!({
+            "v":1,"ts":"2026-12-13T10:20:06Z","build":"0.2.0","tool":"run_code","outcome":"completed","blame":"ok",
+            "total_ms":20,"helpers":{"run":3,"pwsh":0,"bash":0,"non_zero":0,"spawn_error":0,"timed_out":0,"truncated":0,"helper_bytes":100,"peak_concurrency":1}
+        }),
+    ];
+    let conc_body = conc_lines.iter().map(|v| serde_json::to_string(v).unwrap()).collect::<Vec<_>>().join("\n") + "\n";
+    fs::write(conc_dir.join("calls-2026-12.jsonl"), conc_body).unwrap();
+
+    let conc_json_out = StatsCmd::new().stats_dir(&conc_dir).args(["--all", "--json"]).run();
+    assert_eq!(conc_json_out.code, 0, "stderr={}", conc_json_out.stderr);
+    let cj: Value = serde_json::from_str(&conc_json_out.stdout).expect("valid conc json");
+    assert_frozen_json_shape(&cj);
+    let ch = &cj["summary"]["helpers"];
+    assert_eq!(ch["concurrency_samples"], 6);
+    assert_eq!(ch["multi_helper"], 6);
+    assert_eq!(ch["multi_concurrency_samples"], 3);
+    assert_eq!(ch["serial_multi_calls"], 2);
+    assert_eq!(ch["serial_multi_ratio"], 0.6667);
+    let s_calls = ch["serial_multi_calls"].as_u64().unwrap();
+    let m_samples = ch["multi_concurrency_samples"].as_u64().unwrap();
+    let m_helper = ch["multi_helper"].as_u64().unwrap();
+    let c_samples = ch["concurrency_samples"].as_u64().unwrap();
+    assert!(s_calls <= m_samples && m_samples <= m_helper.min(c_samples), "invariant violated: {ch}");
+
+    let conc_txt_out = StatsCmd::new().stats_dir(&conc_dir).arg("--all").run();
+    assert_eq!(conc_txt_out.code, 0, "stderr={}", conc_txt_out.stderr);
+    assert!(
+        conc_txt_out
+            .stdout
+            .contains("子命令并发（样本=6）：有排队的调用=1，排队子命令=1，峰值并发=2 | 多命令串行=2/3（66.7%）\n"),
+        "{}",
+        conc_txt_out.stdout
+    );
+
+    // 零合格多命令并发样本：JSON serial_multi_ratio 为 null，文本保持原格式零变化
+    let zero_multi_dir = root.join("zero-multi-concurrency");
+    fs::create_dir_all(&zero_multi_dir).unwrap();
+    let zm_line = json!({
+        "v":1,"ts":"2026-12-13T10:30:00Z","build":"0.2.0","tool":"run_code","outcome":"completed","blame":"ok",
+        "total_ms":10,"helpers":{"run":1,"pwsh":0,"bash":0,"non_zero":0,"spawn_error":0,"timed_out":0,"truncated":0,"helper_bytes":100,"queued":0,"peak_concurrency":1}
+    });
+    fs::write(zero_multi_dir.join("calls-2026-12.jsonl"), format!("{zm_line}\n")).unwrap();
+    let zm_json: Value =
+        serde_json::from_str(&StatsCmd::new().stats_dir(&zero_multi_dir).args(["--all", "--json"]).run().stdout)
+            .expect("valid zm json");
+    assert_frozen_json_shape(&zm_json);
+    assert_eq!(zm_json["summary"]["helpers"]["multi_concurrency_samples"], 0);
+    assert_eq!(zm_json["summary"]["helpers"]["serial_multi_calls"], 0);
+    assert!(zm_json["summary"]["helpers"]["serial_multi_ratio"].is_null());
+    let zm_txt = StatsCmd::new().stats_dir(&zero_multi_dir).arg("--all").run();
+    assert!(
+        zm_txt.stdout.contains("子命令并发（样本=1）：有排队的调用=0，排队子命令=0，峰值并发=1\n"),
+        "{}",
+        zm_txt.stdout
+    );
+    assert!(!zm_txt.stdout.contains("多命令串行="), "{}", zm_txt.stdout);
 }
 
 /// 切片 2：验证 `summary.helper_filter` 新增 10 键（严格 `filter_eligible` 三段流水、缺失 `returned_bytes`

@@ -67,6 +67,32 @@ const EXE_WHITELIST: &[&str] = &[
     "ruff",
     "mypy",
     "clippy",
+    "agy",
+    "codex",
+    "claude",
+    "wrangler",
+    "cf",
+    "deno",
+    "esbuild",
+    "vite",
+    "tsx",
+    "playwright",
+    "jq",
+    "sqlite3",
+    "ffmpeg",
+    "ssh",
+    "scp",
+    "wsl",
+    "adb",
+    "where",
+    "tasklist",
+    "robocopy",
+    "winget",
+    "scoop",
+    "clang",
+    "gcc",
+    "ninja",
+    "zig",
 ];
 
 /// 工具类别（未知工具统一归一化为 `unknown`，不落盘原始工具名）。
@@ -508,6 +534,15 @@ impl CallRecord {
     /// 是否只是"正常完成但有单条命令超时"：默认文本摘录据此降噪，`--defects` 与 JSON 视图不受影响。
     pub fn is_ok_only_unclean(&self) -> bool {
         self.blame == Blame::Ok && self.unclean && !self.spill_failed && !self.job_release_failed && !self.pump_io_error
+    }
+
+    /// 是否只是“调用方代码/参数错且顺带发生过单条子命令超时”：非插件/环境缺陷，默认文本摘录降噪。
+    pub fn is_caller_only_unclean(&self) -> bool {
+        matches!(self.blame, Blame::CallerCodeError | Blame::CallerMisuse)
+            && self.unclean
+            && !self.spill_failed
+            && !self.job_release_failed
+            && !self.pump_io_error
     }
 
     /// 显式开启调试开关后，是否满足上下文捕获条件（非 `ok` 或带辅助异常标志）。

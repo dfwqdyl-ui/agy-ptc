@@ -371,10 +371,16 @@ fn format_defect_line(r: &CallRecord, allow_context: bool) -> String {
         }
     } else if r.is_ok_only_unclean() {
         " [ok_unclean]"
+    } else if r.is_caller_only_unclean() {
+        " [caller_unclean]"
     } else {
         ""
     };
-    let code = r.error_code.as_deref().unwrap_or("-");
+    let code = match (r.error_code.as_deref(), r.error_subcode) {
+        (Some(c), Some(sub)) => format!("{c} ({})", sub.as_str()),
+        (Some(c), None) => c.to_string(),
+        (None, _) => "-".to_string(),
+    };
     let mut line = format!(
         "  - {} | {} | {} | {} | {}{} | {}",
         r.ts,
@@ -454,13 +460,19 @@ pub(crate) fn render_text_summary(
 
     // 1. 效果总览
     out.push_str("\n【1. 效果总览】\n");
+    let run_exited_suffix = if c.run_calls > 0 {
+        format!(" | run 非零退出：{}（{}）", c.run_exited_calls, format_share_pct(c.run_exited_calls, c.run_calls))
+    } else {
+        String::new()
+    };
     out.push_str(&format!(
-        "  总调用：{}（run_code={}, run={}, unknown={}） | 正常率：{}\n",
+        "  总调用：{}（run_code={}, run={}, unknown={}） | 正常率：{}{}\n",
         c.total_calls,
         c.run_code_calls,
         c.run_calls,
         c.unknown_calls,
         format_share_pct(c.blame.ok, c.total_calls),
+        run_exited_suffix,
     ));
     out.push_str(&format!(
         "  批处理（run_code）：平均合并子命令={}（样本={}） | 子命令合计={}（run={}, pwsh={}, bash={}, non_zero={}, spawn_error={}, timed_out={}, truncated={}）\n",
@@ -489,12 +501,23 @@ pub(crate) fn render_text_summary(
     ));
     let conc = &c.helpers.concurrency;
     if conc.samples > 0 {
+        let serial_suffix = if conc.multi_samples > 0 {
+            format!(
+                " | 多命令串行={}/{}（{}）",
+                conc.serial_multi_calls,
+                conc.multi_samples,
+                format_ratio_pct(conc.serial_multi_ratio(), 1),
+            )
+        } else {
+            String::new()
+        };
         out.push_str(&format!(
-            "    子命令并发（样本={}）：有排队的调用={}，排队子命令={}，峰值并发={}\n",
+            "    子命令并发（样本={}）：有排队的调用={}，排队子命令={}，峰值并发={}{}\n",
             conc.samples,
             conc.queued_calls,
             conc.queued_helpers_total,
             format_opt_u64(conc.peak_max),
+            serial_suffix,
         ));
     }
     let stash = &c.stash.totals;
@@ -625,7 +648,11 @@ pub(crate) fn render_text_summary(
     } else {
         out.push_str(&format!("  Top 错误热点（最多 {} 项）：\n", opts.limit));
         for e in &rep.top_errors {
-            let sub = e.error_subcode.map(|s| format!(" ({s})")).unwrap_or_default();
+            let sub = match e.error_subcode {
+                Some(s) => format!(" ({s})"),
+                None if e.error_code == "user_runtime_error" => " (legacy)".to_string(),
+                None => String::new(),
+            };
             out.push_str(&format!("    - {} / {}{}: {}\n", e.blame.as_str(), e.error_code, sub, e.count));
         }
     }
@@ -702,8 +729,18 @@ pub(crate) fn render_text_summary(
         }
     } else {
         let cap = opts.limit.min(10);
-        let (noise, defects): (Vec<_>, Vec<_>) =
-            rep.all_defects.into_iter().partition(|i| i.record.is_ok_only_unclean());
+        let mut ok_noise = 0usize;
+        let mut caller_noise = 0usize;
+        let mut defects = Vec::new();
+        for item in rep.all_defects {
+            if item.record.is_ok_only_unclean() {
+                ok_noise += 1;
+            } else if item.record.is_caller_only_unclean() {
+                caller_noise += 1;
+            } else {
+                defects.push(item);
+            }
+        }
         let shown = defects.len().min(cap);
         out.push_str("\n【4. 近期疑似插件/环境问题摘录】\n");
         if defects.is_empty() {
@@ -718,10 +755,12 @@ pub(crate) fn render_text_summary(
                 out.push_str(&format_defect_line(&item.record, allow_context));
             }
         }
-        if !noise.is_empty() {
+        if ok_noise > 0 {
+            out.push_str(&format!("  另含 {ok_noise} 条仅带 unclean 标志的 ok 记录（使用 --defects 查看完整明细）\n"));
+        }
+        if caller_noise > 0 {
             out.push_str(&format!(
-                "  另含 {} 条仅带 unclean 标志的 ok 记录（使用 --defects 查看完整明细）\n",
-                noise.len()
+                "  另含 {caller_noise} 条仅带 unclean 标志的调用方错误记录（使用 --defects 查看完整明细）\n"
             ));
         }
     }
@@ -797,6 +836,7 @@ pub(crate) fn build_json_report(
             "total_calls": c.total_calls,
             "run_code_calls": c.run_code_calls,
             "run_calls": c.run_calls,
+            "run_exited_calls": c.run_exited_calls,
             "unknown_calls": c.unknown_calls,
             "ok_rate": c.ok_rate,
             "helpers": {
@@ -824,6 +864,9 @@ pub(crate) fn build_json_report(
                 "queued_calls": c.helpers.concurrency.queued_calls,
                 "queued_helpers_total": c.helpers.concurrency.queued_helpers_total,
                 "peak_concurrency_max": c.helpers.concurrency.peak_max,
+                "multi_concurrency_samples": c.helpers.concurrency.multi_samples,
+                "serial_multi_calls": c.helpers.concurrency.serial_multi_calls,
+                "serial_multi_ratio": c.helpers.concurrency.serial_multi_ratio(),
             },
             "stash": {
                 "samples": c.stash.samples,
@@ -982,6 +1025,9 @@ fn defect_to_json(rec: &CallRecord, allow_context: bool) -> Value {
     obj.insert("blame".into(), Value::from(rec.blame.as_str()));
     if let Some(code) = &rec.error_code {
         obj.insert("error_code".into(), Value::from(code.as_str()));
+    }
+    if let Some(sub) = rec.error_subcode {
+        obj.insert("error_subcode".into(), Value::from(sub.as_str()));
     }
     if let Some(stage) = rec.stage {
         obj.insert("stage".into(), Value::from(stage.as_str()));

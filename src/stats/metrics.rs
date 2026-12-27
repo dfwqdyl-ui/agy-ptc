@@ -11,6 +11,8 @@ use super::record::{Blame, CallRecord, Confidence, HelperStats, Outcome, StashSt
 const LARGE_BYTES_THRESHOLD: u64 = 50_000;
 /// 长任务耗时阈值（60,000 ms），以 `total_ms >= SLOW_MS_THRESHOLD` 判定。
 const SLOW_MS_THRESHOLD: u64 = 60_000;
+/// “单命令疑似透传”允许的最大脚本行数（超出视为正常编排脚本；缺失 `code_lines` 的旧记录保持兼容）。
+const SINGLE_RUN_PASSTHROUGH_MAX_LINES: u64 = 8;
 
 /// 单类耗时的样本数与分位汇总。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -76,6 +78,15 @@ pub(super) struct ConcurrencyMetrics {
     pub(super) queued_calls: u64,
     pub(super) queued_helpers_total: u64,
     pub(super) peak_max: Option<u64>,
+    pub(super) multi_samples: u64,
+    pub(super) serial_multi_calls: u64,
+}
+
+impl ConcurrencyMetrics {
+    /// 合格多命令样本中槽位峰值为 1 的比例；零样本返回 `None`。
+    pub(super) fn serial_multi_ratio(&self) -> Option<f64> {
+        round_ratio4_u128(u128::from(self.serial_multi_calls), u128::from(self.multi_samples))
+    }
 }
 
 /// 会话暂存 `store()`/`load()` 成功次数汇总（`summary.stash`）。
@@ -239,6 +250,7 @@ pub(super) struct CoreMetrics {
     pub(super) total_calls: u64,
     pub(super) run_code_calls: u64,
     pub(super) run_calls: u64,
+    pub(super) run_exited_calls: u64,
     pub(super) unknown_calls: u64,
     pub(super) ok_rate: f64,
     pub(super) helpers: HelpersMetrics,
@@ -288,7 +300,14 @@ struct HelpersAccumulator {
 }
 
 impl HelpersAccumulator {
-    fn record(&mut self, h: HelperStats, is_ok_outcome: bool, raw_bytes: Option<u64>) {
+    fn record(
+        &mut self,
+        h: HelperStats,
+        is_ok_outcome: bool,
+        raw_bytes: Option<u64>,
+        code_lines: Option<u64>,
+        has_stash: bool,
+    ) {
         self.samples += 1;
         self.totals.run = self.totals.run.saturating_add(h.run);
         self.totals.pwsh = self.totals.pwsh.saturating_add(h.pwsh);
@@ -304,6 +323,12 @@ impl HelpersAccumulator {
             c.queued_calls += u64::from(queued > 0);
             c.queued_helpers_total = c.queued_helpers_total.saturating_add(queued);
             c.peak_max = c.peak_max.max(Some(peak));
+            if is_ok_outcome && h.total_commands().saturating_sub(h.spawn_error) >= 2 && peak >= 1 {
+                c.multi_samples += 1;
+                if peak == 1 {
+                    c.serial_multi_calls += 1;
+                }
+            }
         }
         if is_ok_outcome {
             let count = h.total_commands();
@@ -326,6 +351,8 @@ impl HelpersAccumulator {
                 && h.pwsh == 0
                 && h.bash == 0
                 && is_passthrough_ratio(raw, h.helper_bytes)
+                && !has_stash
+                && code_lines.is_none_or(|n| n <= SINGLE_RUN_PASSTHROUGH_MAX_LINES)
             {
                 self.single_run_passthrough += 1;
             }
@@ -581,6 +608,7 @@ pub(super) struct CoreMetricsAccumulator {
     total_calls: u64,
     run_code_calls: u64,
     run_calls: u64,
+    run_exited_calls: u64,
     unknown_calls: u64,
     helpers: HelpersAccumulator,
     render: RenderAccumulator,
@@ -608,14 +636,19 @@ impl CoreMetricsAccumulator {
             Tool::RunCode => {
                 self.run_code_calls += 1;
                 if let Some(h) = r.helpers {
-                    self.helpers.record(h, is_ok_outcome, r.raw_bytes);
+                    self.helpers.record(h, is_ok_outcome, r.raw_bytes, r.code_lines, r.stash.is_some());
                     self.filter.record(h.helper_bytes, is_ok_outcome, r.raw_bytes, r.returned_bytes);
                 }
                 if let Some(s) = r.stash {
                     self.stash.record(s);
                 }
             }
-            Tool::Run => self.run_calls += 1,
+            Tool::Run => {
+                self.run_calls += 1;
+                if r.outcome == Outcome::Exited {
+                    self.run_exited_calls += 1;
+                }
+            }
             Tool::Unknown => self.unknown_calls += 1,
         }
     }
@@ -626,6 +659,7 @@ impl CoreMetricsAccumulator {
             total_calls,
             run_code_calls: self.run_code_calls,
             run_calls: self.run_calls,
+            run_exited_calls: self.run_exited_calls,
             unknown_calls: self.unknown_calls,
             ok_rate: round_ratio4_u128(u128::from(self.blame.ok), u128::from(total_calls)).unwrap_or(0.0),
             helpers: self.helpers.finish(),
