@@ -1,4 +1,4 @@
-// agy-ptc-runtime version=0.2.0 source-hash=b11967b489808db6
+// agy-ptc-runtime version=0.2.0 source-hash=c44a211604963197
 "use strict";
 var __getOwnPropNames = Object.getOwnPropertyNames;
 var __commonJS = (cb, mod) => function __require() {
@@ -198,7 +198,8 @@ var require_errors = __commonJS({
       "EXDEV",
       "ENAMETOOLONG",
       "EROFS",
-      "ELOOP"
+      "ELOOP",
+      "EBADF"
     ]);
     var FS_PATH_SYSCALLS = /* @__PURE__ */ new Set([
       "open",
@@ -206,6 +207,7 @@ var require_errors = __commonJS({
       "lstat",
       "scandir",
       "mkdir",
+      "mkdtemp",
       "rmdir",
       "unlink",
       "rename",
@@ -221,7 +223,20 @@ var require_errors = __commonJS({
       "utime",
       "watch"
     ]);
-    var FS_FD_SYSCALLS = /* @__PURE__ */ new Set(["read", "write", "fstat"]);
+    var FS_FD_SYSCALLS = /* @__PURE__ */ new Set([
+      "read",
+      "write",
+      "fstat",
+      "opendir",
+      "ftruncate",
+      "close",
+      "fsync",
+      "fdatasync",
+      "futime",
+      "fchmod",
+      "fchown"
+    ]);
+    var CP_SYSCALL_RE = /^(?:spawn|spawnSync|execFile|execFileSync)(?: |$)/;
     var NATIVE_CTOR_RE = /^function (SyntaxError|TypeError|ReferenceError|RangeError|Error)\(\) \{ \[native code\] \}$/;
     var SUBCODE_BY_CTOR = {
       SyntaxError: "syntax_error",
@@ -229,10 +244,9 @@ var require_errors = __commonJS({
       ReferenceError: "reference_error",
       RangeError: "range_error"
     };
-    function isFsError(err, code) {
+    function isFsError(err, code, syscall) {
       if (code.startsWith("ERR_FS_")) return true;
       if (!FS_CODES.has(code)) return false;
-      const { syscall } = err;
       return FS_FD_SYSCALLS.has(syscall) || FS_PATH_SYSCALLS.has(syscall) && typeof err.path === "string";
     }
     function nativeCtorName(proto) {
@@ -242,17 +256,33 @@ var require_errors = __commonJS({
     function classifyUserError(err) {
       try {
         if (!isNativeError(err)) return "other";
-        const { code } = err;
+        const { code, syscall } = err;
         if (typeof code === "string") {
           if (code === "MODULE_NOT_FOUND" || code === "ERR_MODULE_NOT_FOUND") return "module_not_found";
-          if (isFsError(err, code)) return "fs_error";
+          if (isFsError(err, code, syscall)) return "fs_error";
+          if (code === "ERR_ASSERTION") return "assertion_error";
+          if (code.startsWith("ERR_CHILD_PROCESS_") || typeof syscall === "string" && CP_SYSCALL_RE.test(syscall)) {
+            return "child_process_error";
+          }
         }
         const proto = Object.getPrototypeOf(err);
         const ctorName = nativeCtorName(proto);
         if (ctorName === void 0 || err.name !== ctorName) return "other";
         if (ctorName !== "Error") return SUBCODE_BY_CTOR[ctorName];
         const base = Object.getPrototypeOf(proto);
-        return !code && base !== null && Object.getPrototypeOf(base) === null ? "thrown_error" : "other";
+        if (base === null || Object.getPrototypeOf(base) !== null) return "other";
+        if (code === void 0) {
+          const { pid, output, status, signal: signal2 } = err;
+          if (Number.isInteger(pid) && Array.isArray(output) && (Number.isInteger(status) && status !== 0 || typeof signal2 === "string")) {
+            return "child_process_error";
+          }
+          return "thrown_error";
+        }
+        const { cmd, killed, signal } = err;
+        if (typeof cmd === "string" && typeof killed === "boolean" && (Number.isInteger(code) && code !== 0 || code === null && typeof signal === "string")) {
+          return "child_process_error";
+        }
+        return "other";
       } catch {
         return "other";
       }

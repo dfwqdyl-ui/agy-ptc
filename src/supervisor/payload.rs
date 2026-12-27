@@ -179,6 +179,8 @@ fn parse_error_subcode(s: &str) -> Option<ErrorSubcode> {
     match s {
         "module_not_found" => Some(ErrorSubcode::ModuleNotFound),
         "fs_error" => Some(ErrorSubcode::FsError),
+        "assertion_error" => Some(ErrorSubcode::AssertionError),
+        "child_process_error" => Some(ErrorSubcode::ChildProcessError),
         "syntax_error" => Some(ErrorSubcode::SyntaxError),
         "type_error" => Some(ErrorSubcode::TypeError),
         "reference_error" => Some(ErrorSubcode::ReferenceError),

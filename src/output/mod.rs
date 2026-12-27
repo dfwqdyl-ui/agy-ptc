@@ -201,6 +201,8 @@ impl FaultKind {
 pub enum ErrorSubcode {
     ModuleNotFound,
     FsError,
+    AssertionError,
+    ChildProcessError,
     SyntaxError,
     TypeError,
     ReferenceError,

@@ -837,12 +837,16 @@ fs.writeFileSync(p.metaPath, p.code);"#,
     // (元数据, 子码, stash 是否保留, helpers 是否保留)
     let cases = [
         (meta(user, json!({"errorSubcode": "fs_error"})), Some("fs_error"), true, true),
+        (meta(user, json!({"errorSubcode": "assertion_error"})), Some("assertion_error"), true, true),
+        (meta(user, json!({"errorSubcode": "child_process_error"})), Some("child_process_error"), true, true),
         (meta(user, json!({})), None, true, true),
         (meta(user, json!({"errorSubcode": "C:\\secret\\file"})), None, true, true),
         (meta(user, json!({"errorSubcode": 7})), None, true, true),
         (meta("unattributed_uncaught", json!({"errorSubcode": "type_error"})), None, true, true),
         (meta("js_syntax_error", json!({"errorSubcode": "syntax_error"})), None, true, true),
+        (meta("js_syntax_error", json!({"errorSubcode": "assertion_error"})), None, true, true),
         (meta("future_unknown_code", json!({"errorSubcode": "other"})), None, true, true),
+        (meta("future_unknown_code", json!({"errorSubcode": "child_process_error"})), None, true, true),
         (meta(user, json!({"stash": "secret-key"})), None, false, true),
         (meta(user, json!({"stash": {"writes": 1, "reads": 1, "hits": 1}})), None, false, true),
         (meta(user, json!({"stash": {"writes": -1, "reads": 1, "hits": 1, "deletes": 0}})), None, false, true),
@@ -927,7 +931,7 @@ fn concurrency_and_stash_gauges_flow_from_runtime_to_summary() {
     }
 }
 
-/// `user_runtime_error` 的 8 类受控子码：每个程序抛一个错，核对主码不变、子码精确；其他主码不带子码。
+/// `user_runtime_error` 的 10 类受控子码：双握手下每个程序抛一个错，核对主码不变、子码精确；其他主码不带子码。
 #[test]
 fn user_runtime_error_subcodes_are_classified_by_error_identity() {
     let node = path_js(&common::node_exe());
@@ -952,9 +956,21 @@ fn user_runtime_error_subcodes_are_classified_by_error_identity() {
         "fs.readFileSync(dir);",
         // ERR_FS_*：直接原型的构造器不是原生函数，只看 code
         "fs.rmSync(dir);",
+        // Node 24 下新增覆盖：opendir 无 path、mkdtemp 带 path、无效 fd 触发 EBADF
+        "fs.opendirSync(path.join(dir, 'missing'));",
+        "fs.mkdtempSync(path.join(dir, 'missing', 'p-'));",
+        "fs.readFileSync(999999);",
+        "fs.ftruncateSync(999999);",
+        "fs.closeSync(999999);",
+        "fs.fsyncSync(999999);",
+        "fs.fdatasyncSync(999999);",
+        "fs.futimesSync(999999, 0, 0);",
+        "fs.fchmodSync(999999, 0o644);",
     ] {
         add("fs_error", &format!("{fs_prelude}{code}"));
     }
+    // Windows 下 fs.fchownSync(999999, 0, 0) 不抛错，用错误形状夹具覆盖
+    add("fs_error", &sys("code: 'EBADF', syscall: 'fchown'"));
     for code in [
         "ENOENT",
         "EACCES",
@@ -972,16 +988,111 @@ fn user_runtime_error_subcodes_are_classified_by_error_identity() {
         "ENAMETOOLONG",
         "EROFS",
         "ELOOP",
+        "EBADF",
     ] {
         add("fs_error", &sys(&format!("code: '{code}', syscall: 'open', path: 'p'")));
     }
     for syscall in [
-        "open", "stat", "lstat", "fstat", "scandir", "read", "write", "mkdir", "rmdir", "unlink", "rename", "copyfile",
-        "access", "chmod", "chown", "realpath", "readlink", "symlink", "link", "truncate", "utime", "watch",
+        "open",
+        "stat",
+        "lstat",
+        "fstat",
+        "scandir",
+        "read",
+        "write",
+        "mkdir",
+        "mkdtemp",
+        "rmdir",
+        "unlink",
+        "rename",
+        "copyfile",
+        "access",
+        "chmod",
+        "chown",
+        "realpath",
+        "readlink",
+        "symlink",
+        "link",
+        "truncate",
+        "utime",
+        "watch",
+        "opendir",
+        "ftruncate",
+        "close",
+        "fsync",
+        "fdatasync",
+        "futime",
+        "fchmod",
+        "fchown",
     ] {
         add("fs_error", &sys(&format!("code: 'EPERM', syscall: '{syscall}', path: 'p'")));
-        let by_fd = ["read", "write", "fstat"].contains(&syscall);
+        let by_fd = [
+            "read",
+            "write",
+            "fstat",
+            "opendir",
+            "ftruncate",
+            "close",
+            "fsync",
+            "fdatasync",
+            "futime",
+            "fchmod",
+            "fchown",
+        ]
+        .contains(&syscall);
         add(if by_fd { "fs_error" } else { "other" }, &sys(&format!("code: 'EPERM', syscall: '{syscall}'")));
+    }
+
+    // assertion_error
+    for code in ["require('assert')(false);", "require('node:assert').strictEqual(1, 2);"] {
+        add("assertion_error", code);
+    }
+
+    // child_process_error：同步/异步报错先在脚本内断言真实属性再重抛，避免启动失败导致同子码假绿
+    let cp_cases = [
+        "require('child_process').execFileSync('agy-ptc-no-such-exe');".to_string(),
+        sys("code: 'ENOENT', syscall: 'spawnSync git', path: 'git'"),
+        sys("code: 'ENOENT', syscall: 'spawn git', path: 'git'"),
+        sys("pid: 123, output: [], status: null, signal: 'SIGTERM'"),
+        format!(
+            "try {{ require('child_process').execFileSync({node}, ['-e', 'process.exit(3)']); }}\
+             catch (e) {{ if (e.code !== undefined || e.status !== 3 || !Number.isInteger(e.pid) || !Array.isArray(e.output)) throw new TypeError('bad shape'); throw e; }}"
+        ),
+        format!(
+            "try {{ const n = {node}; require('child_process').execSync(`\"${{n}}\" -e \"process.exit(4)\"`); }}\
+             catch (e) {{ if (e.code !== undefined || e.status !== 4 || !Number.isInteger(e.pid) || !Array.isArray(e.output)) throw new TypeError('bad shape'); throw e; }}"
+        ),
+        format!(
+            "try {{ require('child_process').execFileSync({node}, ['-e', 'setTimeout(() => {{}}, 5000)'], {{ timeout: 100 }}); }}\
+             catch (e) {{ if (e.code !== 'ETIMEDOUT' || typeof e.signal !== 'string') throw new TypeError('bad shape'); throw e; }}"
+        ),
+        "const r = require('child_process').spawnSync('agy-ptc-no-such-exe');\
+         if (!r.error || r.error.code !== 'ENOENT' || typeof r.error.syscall !== 'string') throw new TypeError('bad shape');\
+         throw r.error;"
+            .to_string(),
+        format!(
+            "const execFile = require('util').promisify(require('child_process').execFile);\
+             try {{ await execFile({node}, ['-e', 'process.exit(5)']); }}\
+             catch (e) {{ if (e.code !== 5 || typeof e.cmd !== 'string' || typeof e.killed !== 'boolean') throw new TypeError('bad shape'); throw e; }}"
+        ),
+        format!(
+            "const exec = require('util').promisify(require('child_process').exec);\
+             try {{ const n = {node}; await exec(`\"${{n}}\" -e \"process.exit(6)\"`); }}\
+             catch (e) {{ if (e.code !== 6 || typeof e.cmd !== 'string' || typeof e.killed !== 'boolean') throw new TypeError('bad shape'); throw e; }}"
+        ),
+        format!(
+            "const execFile = require('util').promisify(require('child_process').execFile);\
+             try {{ await execFile({node}, ['-e', 'setTimeout(() => {{}}, 5000)'], {{ timeout: 100 }}); }}\
+             catch (e) {{ if (e.code !== null || typeof e.signal !== 'string' || typeof e.cmd !== 'string' || typeof e.killed !== 'boolean') throw new TypeError('bad shape'); throw e; }}"
+        ),
+        format!(
+            "const exec = require('util').promisify(require('child_process').exec);\
+             try {{ const n = {node}; await exec(`\"${{n}}\" -e \"process.stdout.write('x'.repeat(2048))\"`, {{ maxBuffer: 64 }}); }}\
+             catch (e) {{ if (e.code !== 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') throw new TypeError('bad shape'); throw e; }}"
+        ),
+    ];
+    for code in &cp_cases {
+        add("child_process_error", code);
     }
 
     for code in ["JSON.parse('{');", "eval('if (');", "throw new SyntaxError('x');"] {
@@ -992,6 +1103,7 @@ fn user_runtime_error_subcodes_are_classified_by_error_identity() {
         "require('path').join(1);",
         "require('vm').runInNewContext('null.x');",
         "throw require('vm').runInNewContext('new TypeError(\"x\")');",
+        "throw Object.assign(new TypeError('x'), { pid: 1, output: [], status: 1 });",
     ] {
         add("type_error", code);
     }
@@ -1006,6 +1118,10 @@ fn user_runtime_error_subcodes_are_classified_by_error_identity() {
         "throw require('vm').runInNewContext('new Error(\"x\")');",
         // 只有 message 读不出来：分类不依赖 message
         "throw Object.defineProperty(new Error('x'), 'message', { get() { throw new Error('y'); } });",
+        // 无 code 普通 Error 附带非合格同步子进程字段时回退 thrown_error
+        "throw Object.assign(new Error('x'), { pid: NaN, output: [], status: 1 });",
+        "throw Object.assign(new Error('x'), { pid: Infinity, output: [], status: 1 });",
+        "throw Object.assign(new Error('x'), { pid: 1, output: [], status: 0 });",
     ] {
         add("thrown_error", code);
     }
@@ -1015,9 +1131,11 @@ fn user_runtime_error_subcodes_are_classified_by_error_identity() {
         "throw undefined;",
         "throw { code: 'ENOENT', syscall: 'open', path: 'p' };",
         "throw { code: 'MODULE_NOT_FOUND', name: 'TypeError' };",
+        "throw { code: 'ERR_ASSERTION' };",
         "throw Object.create(TypeError.prototype);",
         "throw new Proxy(new TypeError('x'), {});",
         "class E extends Error {} throw new E('x');",
+        "class Sub extends Error { pid = 1; output = []; status = 1; } throw new Sub('x');",
         "class Fake extends Error { name = 'TypeError'; } throw new Fake('x');",
         "class SubTE extends TypeError {} throw new SubTE('x');",
         "class SubSE extends SyntaxError { name = 'SyntaxError'; } throw new SubSE('x');",
@@ -1028,20 +1146,24 @@ fn user_runtime_error_subcodes_are_classified_by_error_identity() {
         "throw Object.setPrototypeOf(new Error('x'), Object.assign(Object.create(Error.prototype), { constructor: Error }));",
         "throw Object.setPrototypeOf(new Error('x'), Object.assign(Object.create(null), { constructor: Error, name: 'Error' }));",
         "decodeURIComponent('%');",
-        "require('assert')(false);",
-        "require('child_process').execFileSync('agy-ptc-no-such-exe');",
         "throw Object.defineProperty(new TypeError('x'), 'name', { get() { throw new Error('y'); } });",
         "throw Object.defineProperty(new Error('x'), 'code', { get() { throw new Error('y'); } });",
+        "throw Object.defineProperty(Object.assign(new Error('x'), { code: 'ENOENT' }), 'syscall', { get() { throw new Error('y'); } });",
+        "throw Object.defineProperty(new Error('x'), 'pid', { get() { throw new Error('y'); } });",
+        "throw Object.defineProperty(Object.assign(new Error('x'), { code: 1 }), 'cmd', { get() { throw new Error('y'); } });",
         "throw Object.setPrototypeOf(new Error('x'), new Proxy({}, { getPrototypeOf() { throw 1; } }));",
-        // code 不是字符串：不参与匹配，但也不算"没有 code"
+        // code 不是字符串：不参与匹配，但也不算"没有 code"；异步子进程负例亦归 other
         "throw Object.assign(new Error('x'), { code: 42 });",
+        "throw Object.assign(new Error('x'), { code: null });",
+        "throw Object.assign(new Error('x'), { cmd: 'x', killed: false, code: 0 });",
+        "throw Object.assign(new Error('x'), { cmd: 'x', killed: false, code: NaN });",
+        "throw Object.assign(new Error('x'), { cmd: 'x', killed: false, code: Infinity });",
         "throw Object.assign(new Error('x'), { code: { startsWith: () => true } });",
     ] {
         add("other", code);
     }
     for props in [
-        "code: 'ENOENT', syscall: 'spawnSync git', path: 'git'",
-        "code: 'ENOENT', syscall: 'spawn git', path: 'git'",
+        "code: 'E', syscall: 'spawn-task'",
         "code: 'EPERM', syscall: 'open', path: 1",
         "code: 'EPERM', path: 'p'",
         "code: 'ETIMEDOUT', syscall: 'read'",
@@ -1066,10 +1188,12 @@ fn user_runtime_error_subcodes_are_classified_by_error_identity() {
     }
 
     let codes: Vec<&str> = cases.iter().map(|(c, _)| c.as_str()).collect();
-    let out = run_and_collect("stats-rt-subcode", Handshake::Discover, &[], &codes);
-    for ((code, want), (text, rec)) in cases.iter().zip(&out) {
-        assert_eq!(rec["error_code"] == "user_runtime_error", want.is_some(), "{code}\n{text}\n{rec}");
-        assert_eq!(rec.get("error_subcode").and_then(Value::as_str), *want, "{code}\n{text}\n{rec}");
+    for h in Handshake::ALL {
+        let out = run_and_collect("stats-rt-subcode", h, &[], &codes);
+        for ((code, want), (text, rec)) in cases.iter().zip(&out) {
+            assert_eq!(rec["error_code"] == "user_runtime_error", want.is_some(), "{h:?} {code}\n{text}\n{rec}");
+            assert_eq!(rec.get("error_subcode").and_then(Value::as_str), *want, "{h:?} {code}\n{text}\n{rec}");
+        }
     }
 }
 

@@ -112,7 +112,7 @@ fn padded_record(pad: usize) -> CallRecord {
         42,
     );
     rec.error_code = Some("user_runtime_error".into());
-    rec.error_subcode = Some(ErrorSubcode::FsError);
+    rec.error_subcode = Some(ErrorSubcode::ChildProcessError);
     rec.helpers = Some(HelperStats {
         run: 9,
         helper_bytes: 100,
@@ -135,7 +135,7 @@ fn serialize_line_degrades_in_four_levels_and_always_keeps_subcode() {
         let line = padded_record(pad).serialize_line();
         assert!(line.len() < MAX_LINE_BYTES, "pad={pad}: {} + 换行超限", line.len());
         let back = CallRecord::from_json_bytes(line.as_bytes()).expect("降级后仍是合法 v1 记录");
-        assert_eq!(back.error_subcode, Some(ErrorSubcode::FsError), "pad={pad}");
+        assert_eq!(back.error_subcode, Some(ErrorSubcode::ChildProcessError), "pad={pad}");
         assert_eq!(back.error_code.as_deref(), Some("user_runtime_error"), "pad={pad}");
         let level = match (back.error_head.is_some(), back.stash.is_some(), back.helpers) {
             (true, true, Some(h)) if h.queued == Some(1) && h.peak_concurrency == Some(8) => 1,
@@ -176,10 +176,12 @@ fn record_new_fields_roundtrip_and_isolate_corruption() {
     assert!(v["helpers"].get("queued").is_none() && v["helpers"].get("peak_concurrency").is_none(), "{v}");
     assert_eq!(CallRecord::from_json_bytes(v.to_string().as_bytes()).unwrap().helpers, Some(HelperStats::default()));
 
-    // 八个子码全部往返；白名单外、非字符串、或跟在其他主码后面的一律丢弃
+    // 十个子码全部往返；白名单外、非字符串、或跟在其他主码后面的一律丢弃
     for code in [
         "module_not_found",
         "fs_error",
+        "assertion_error",
+        "child_process_error",
         "syntax_error",
         "type_error",
         "reference_error",

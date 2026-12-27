@@ -264,6 +264,8 @@ impl Stage {
 pub enum ErrorSubcode {
     ModuleNotFound,
     FsError,
+    AssertionError,
+    ChildProcessError,
     SyntaxError,
     TypeError,
     ReferenceError,
@@ -277,6 +279,8 @@ impl ErrorSubcode {
         match self {
             ErrorSubcode::ModuleNotFound => "module_not_found",
             ErrorSubcode::FsError => "fs_error",
+            ErrorSubcode::AssertionError => "assertion_error",
+            ErrorSubcode::ChildProcessError => "child_process_error",
             ErrorSubcode::SyntaxError => "syntax_error",
             ErrorSubcode::TypeError => "type_error",
             ErrorSubcode::ReferenceError => "reference_error",
@@ -290,6 +294,8 @@ impl ErrorSubcode {
         match s {
             "module_not_found" => Some(ErrorSubcode::ModuleNotFound),
             "fs_error" => Some(ErrorSubcode::FsError),
+            "assertion_error" => Some(ErrorSubcode::AssertionError),
+            "child_process_error" => Some(ErrorSubcode::ChildProcessError),
             "syntax_error" => Some(ErrorSubcode::SyntaxError),
             "type_error" => Some(ErrorSubcode::TypeError),
             "reference_error" => Some(ErrorSubcode::ReferenceError),

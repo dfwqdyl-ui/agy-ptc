@@ -333,6 +333,8 @@ fn map_error_subcode(sub: output::ErrorSubcode) -> stats::ErrorSubcode {
     match sub {
         O::ModuleNotFound => S::ModuleNotFound,
         O::FsError => S::FsError,
+        O::AssertionError => S::AssertionError,
+        O::ChildProcessError => S::ChildProcessError,
         O::SyntaxError => S::SyntaxError,
         O::TypeError => S::TypeError,
         O::ReferenceError => S::ReferenceError,
