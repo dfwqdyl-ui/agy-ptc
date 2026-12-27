@@ -87,7 +87,8 @@ fn routing_rules() -> String {
 }
 
 /// `rules/AGENTS.md` 不超过 30 行、2500 字节，覆盖四类路由、通用命令中 `run` 优先于 `run_code`、源头裁剪与异常降级。
-/// 用法、示例和限制只写在工具描述里（由下面的描述测试守护）；唯一的例外是“输出不要放进对象”，实测只写在描述里不够。
+/// 详细用法与限制留在工具描述里（由下面的描述测试守护）；仅对实测单靠描述不够的高频行为
+/// （输出不放进对象、独立命令并发、暂存摘要与高频限流参数）保留精炼提醒。
 #[test]
 fn routing_rules_fit_30_lines_and_cover_four_routes() {
     let text = routing_rules();
@@ -174,6 +175,26 @@ fn routing_rules_keep_command_output_out_of_objects() {
     let line = item.iter().find(|l| l.contains("`JSON.stringify`")).unwrap_or(&"");
     for needle in ["stdout", "stderr", "`console.log` 原样打印", "不要放进返回对象", "字面 `\\n`"] {
         assert!(line.contains(needle), "第 4 条没有完整说明输出不要放进对象，缺 {needle}：{item:?}");
+    }
+}
+
+/// 路由规则：第 4 条提醒独立命令并发、批量/跨步结果用 `store`/`load` 暂存摘要，且不出现 `read_file`/`run_command`；
+/// 源头裁剪条附高频命令参数示例。
+#[test]
+fn routing_rules_guide_parallel_stash_and_narrowing() {
+    let text = routing_rules();
+    let item4: Vec<&str> = text.lines().skip_while(|l| !l.starts_with("4. ")).take_while(|l| !l.is_empty()).collect();
+    assert!(!item4.is_empty(), "路由规则缺少第 4 条");
+    let item4_text = item4.join("\n");
+    for needle in ["`Promise.all`", "勿串行循环", "`store`/`load`", "暂存", "仅打印摘要"] {
+        assert!(item4_text.contains(needle), "第 4 条缺少 {needle}：{item4:?}");
+    }
+    for forbidden in ["read_file", "`run_command`"] {
+        assert!(!item4_text.contains(forbidden), "第 4 条不应出现 {forbidden}：{item4:?}");
+    }
+    let narrow = text.lines().find(|l| l.starts_with("- 优先用命令自身的早停或摘要参数")).unwrap_or("");
+    for needle in ["`git diff --stat`", "`rg -l/-c`"] {
+        assert!(narrow.contains(needle), "源头裁剪条缺少 {needle}：{narrow}");
     }
 }
 
@@ -336,6 +357,8 @@ fn run_code_description_has_example_and_all_caveats() {
             "import()",
             "s.code !== 0",
             "s.truncated",
+            "console.error(s.stderr",
+            "not serial await loops",
             "timeoutMs",
             "timedOut",
             "lightweight independent",
@@ -359,6 +382,7 @@ fn run_code_description_has_example_and_all_caveats() {
             assert!(d.contains(needle), "{name} 描述缺少 {needle:?}：{d}");
         }
         assert!(!d.contains("const r = await run('git'"), "{name} 描述不应保留单命令透传旧示例：{d}");
+        assert!(!d.contains("throw new Error"), "{name} 描述示例不应示范 throw new Error：{d}");
         assert!(d.len() <= 2000, "{name} 描述 {} 字节，太长", d.len());
     }
 }
@@ -391,6 +415,9 @@ fn run_description_mentions_limits_and_alternatives() {
             "merged in arrival order",
             "regardless of output size",
             "native command flags",
+            "git diff --stat",
+            "git log -n",
+            "rg -l/-c/-m",
             "head and tail",
             "instead of `cd X; cmd`",
             ".cmd/.bat",

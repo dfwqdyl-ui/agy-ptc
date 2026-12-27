@@ -24,7 +24,7 @@ Narrow output with native command flags (rg -l/-c, git diff --stat); over-budget
 `await` works. Only console.* output and the `return` value come back (strings as-is, others as \
 one-line JSON). Print output with console.log (cleans ANSI and \\r progress, unlike `return`) or \
 return a string; never put stdout/stderr in a returned object (one unreadable line with literal \\n, even spilled). \
-Example: `const [s, t] = await Promise.all([run('git', ['status', '--short']), run('rg', ['-c', 'TODO', 'src'])]); if (s.code !== 0 || s.truncated) throw new Error(s.stderr || 'status failed/truncated'); console.log(s.stdout.trim() || 'clean'); if (t.stdout) console.log(t.stdout.trim());`. \
+Example: `const [s, t] = await Promise.all([run('git', ['status', '--short']), run('rg', ['-c', 'TODO', 'src'])]); if (s.code !== 0 || s.truncated) {{ console.error(s.stderr || 'status failed/truncated'); return; }} console.log(s.stdout.trim() || 'clean'); if (t.stdout) console.log(t.stdout.trim());`. \
 Globals: `run(file, args?, opts?)` launches via argv (no shell; .cmd/.bat use PATHEXT, no line breaks in \
 args, 8191-char limit, %VAR% may re-expand); `pwsh(script, opts?)` is PowerShell 7 (no leading \
 `param()`/`using`); `bash(script, opts?)` is Git Bash. \
@@ -32,7 +32,7 @@ All resolve to {{ code, stdout, stderr, timedOut, truncated }} (non-zero exits d
 2>$null); opts: {{ cwd?, env?, timeoutMs? }} (timeoutMs kills only that command's tree; set it if hang-prone, check \
 timedOut). Log milestones in slow scripts for timeout recovery. \
 `require` and `import()` load Node builtins and cwd modules. \
-Promise.all lightweight independent commands: by default {} run at once, the rest queue; batch heavy builds/tests. \
+Use Promise.all (not serial await loops) for lightweight independent commands: by default {} run at once, the rest queue; batch heavy builds/tests. \
 Sync `store(key, val)` / `load(key)` keep JSON across calls in one MCP session and cwd (undefined deletes; a \
 miss loads undefined): store big data, print a summary. \
 Use run() only for commands that finish; those not awaited are killed on exit; never spawn `detached`.",
@@ -45,7 +45,7 @@ fn run_desc() -> String {
     format!(
         "Run one command directly with an argv array (no shell) and return its stdout and stderr \
 merged in arrival order. Prefer this for any single executable command that needs no JS filtering or branching, \
-regardless of output size: narrow output with native command flags when possible, and output over the budget \
+regardless of output size: narrow output with native command flags (git diff --stat, git log -n, rg -l/-c/-m) when possible, and output over the budget \
 automatically keeps its head and tail inline plus the path of the full output. \
 Example: `{{ \"argv\": [\"rg\", \"-l\", \"TODO\", \"src\"], \"cwd\": \"<abs path>\" }}`; `cwd` is required and must be an existing absolute path (pass it instead of `cd X; cmd`). \
 Same launch rules as run() inside run_code: .cmd/.bat such as npm, pnpm or npx are resolved via PATHEXT (their args \

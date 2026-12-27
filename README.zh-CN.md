@@ -155,7 +155,7 @@ pwsh -File uninstall.ps1 -PurgeData
 
 ```json
 {
-  "code": "const [s, t] = await Promise.all([run('git', ['status', '--short']), run('rg', ['-c', 'TODO', 'src'])]);\nif (s.code !== 0 || s.truncated) throw new Error(s.stderr || 'status failed/truncated');\nconsole.log(s.stdout.trim() || 'clean');\nif (t.stdout) console.log(t.stdout.trim());",
+  "code": "const [s, t] = await Promise.all([run('git', ['status', '--short']), run('rg', ['-c', 'TODO', 'src'])]);\nif (s.code !== 0 || s.truncated) { console.error(s.stderr || 'status failed/truncated'); return; }\nconsole.log(s.stdout.trim() || 'clean');\nif (t.stdout) console.log(t.stdout.trim());",
   "cwd": "E:\\Downloads\\AGY-PTC"
 }
 ```
@@ -212,15 +212,16 @@ agy-ptc --version    # 输出当前版本号（或 -V）
 ### `agy-ptc stats` 用法与数据留存
 
 ```text
-agy-ptc stats [--days <1..=3650> | --all] [--defects] [--limit <1..=10000>] [--by-version] [--show-context] [--json]
+agy-ptc stats [--days <1..=3650> | --all] [--build <prefix>] [--defects] [--limit <1..=10000>] [--by-version] [--show-context] [--json]
 ```
 
-- **窗口与筛选**：默认统计最近 `7` 天（按 UTC 日历日起点 `[today_utc - (N - 1)d 00:00:00Z, now]`）；`--all` 读取全部留存记录（与 `--days` 互斥）；`--limit`（默认 `50`）限制热点、缺陷明细与 `--json` 中 `defects` 数量。
-- **视图与输出**：默认输出四段汇总报表（效果总览、6 类归因漏斗、高频错误热点与 `run` 白名单命令、近期缺陷摘录）；`--defects` 展开疑似插件/环境问题与辅助异常明细（按 `ts` 倒序，同秒按文件出现顺序倒序）；默认摘录不列出仅带 `unclean` 标志的 `ok` 记录，只在末尾给出条数，`--defects` 会列出并标注 `[ok_unclean]`；`--by-version` 按构建版本对比指标；`--json` 输出固定顶层结构的 `schema_version: 1` JSON，其中 `defects` 不过滤这类记录。
-- **脚本错误细分**：错误热点把 `user_runtime_error` 再按 `error_subcode` 分开计数，取值为 `module_not_found`、`fs_error`、`syntax_error`、`type_error`、`reference_error`、`range_error`、`thrown_error`、`other`。只记录类别，不记录报错原文；旧记录没有这个字段，单独成一项。
-- **排队、暂存与落盘来源**（以下为 `--json` 中 `summary` 下的字段；文本报表仅在有对应数据时显示）：
-  - `helpers`：`queued_calls`（有命令排队的调用数）、`queued_helpers_total`（排过队的命令总数）、`peak_concurrency_max`（命令并发峰值）；`concurrency_samples` 是上报了这些数据的调用数。
-  - `stash`：成功的写入、读取、命中、删除次数（`writes`、`reads`、`hits`、`deletes`）与命中率 `hit_rate`。
+- **窗口与筛选**：默认统计最近 `7` 天（按 UTC 日历日起点 `[today_utc - (N - 1)d 00:00:00Z, now]`）；`--all` 读取全部留存记录（与 `--days` 互斥）；`--build <prefix>` 按区分大小写的 ASCII 构建前缀筛选记录（同一前缀可能匹配多个构建，如 `0.2.0+2ed1b12` 会同时匹配 `0.2.0+2ed1b12-dirty`；禁止以 `-` 开头，重复或非法/超 64 字节参数返回退出码 `2`）；`--limit`（默认 `50`）限制热点、缺陷明细与 `--json` 中 `defects` 数量。
+- **视图与输出**：默认输出四段汇总报表（效果总览、6 类归因漏斗、高频错误热点与 `run` 白名单命令、近期缺陷摘录）；`--defects` 展开疑似插件/环境问题与辅助异常明细（按 `ts` 倒序，同秒按文件出现顺序倒序，有 `error_subcode` 时一并显示）；默认摘录会省略仅带 `unclean` 标志的 `ok` 记录与调用方错误记录（`caller_code_error` / `caller_misuse`），并在节末分别独立报告条数，`--defects` 会列出全量并分别标注 `[ok_unclean]` 与 `[caller_unclean]`；`--by-version` 按各构建在查询窗口内的最后活跃时间倒序对比指标（文本首行展示规范化 UTC 日期区间，JSON 输出 `first_ts` / `last_ts`）；`--json` 输出固定顶层结构的 `schema_version: 1` JSON，其中 `defects` 不过滤这类记录且仅在有值时附带 `error_subcode`。
+- **脚本错误细分**：错误热点把 `user_runtime_error` 再按 `error_subcode` 分开计数，取值为 `module_not_found`、`fs_error`、`assertion_error`、`child_process_error`、`syntax_error`、`type_error`、`reference_error`、`range_error`、`thrown_error`、`other`。只记录类别，不记录报错原文；旧记录没有这个字段，单独成一项并在文本热点中标注 `(legacy)`。
+- **总览、排队、暂存与落盘来源**（以下为 `--json` 中 `summary` 下的字段；文本报表仅在有对应数据时显示）：
+  - `run_exited_calls`：`run` 工具的非零退出调用次数（文本总览同时展示占 `run` 调用的比例）。
+  - `helpers`：`queued_calls`（有命令排队的调用数）、`queued_helpers_total`（排过队的命令总数）、`peak_concurrency_max`（命令并发峰值）及 `concurrency_samples`（上报了这些数据的调用数）；`multi_concurrency_samples`、`serial_multi_calls`、`serial_multi_ratio` 统计合格多命令样本中并发槽位峰值为 `1` 的比例（注意：调低 `AGY_PTC_HELPER_CONCURRENCY` 如设为 `1` 会钳制槽位峰值，从而抬高该比例）。`single_run_passthrough` 排除超过 8 行的编排脚本与带 `stash` 埋点的调用。
+  - `stash`：成功的 `store`/`load` 写入、读取、命中、删除次数（`writes`、`reads`、`hits`、`deletes`）与命中率 `hit_rate`。
   - `output_flags.spill_sources`：触发落盘的调用按来源分为五类，合计等于 `spilled`。`run` 是 `run` 工具；`zero_helper` 是没启动任何命令的 `run_code`；`single_pass` 是只有一条命令且输出基本原样返回；`multi_pass` 是多条命令且输出基本全量拼接；其余归 `other`。
 - **退出码**：`0` 正常输出（含目录不存在或 0 有效记录）；`1` 统计目录或匹配月文件不可读/触发本机路径安全拦截；`2` 参数非法、越界、重复或冲突。
 - **本地存储、90 天清理与隐私**：调用记录按 UTC 月度文件写入 `%LOCALAPPDATA%\agy-ptc\stats\calls-YYYY-MM.jsonl`。当某月最后一天距离当前 UTC 日期超过 `90 天` 时，MCP 服务端在启动及跨 UTC 日期首次写入时自动清理过期月文件。默认模式**零调用方原文落盘**；显式开启 `AGY_PTC_STATS_CAPTURE_CONTEXT` 后，非 `ok` 或带辅助异常标志的调用会记录截断后的异常上下文摘要（此时可能包含命令参数、路径或报错中打印的敏感信息，不再承诺零敏感内容），且默认不回显历史调试上下文，仅在显式传入 `--show-context` 时展示。
