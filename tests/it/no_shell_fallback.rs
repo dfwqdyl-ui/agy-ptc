@@ -10,7 +10,7 @@ use common::{Client, Handshake, text_of};
 /// `run` 工具启动不存在的命令：只有一行 `[error]`（没有 cmd 的 "is not recognized" 提示），`isError` 为真。
 #[test]
 fn run_tool_missing_command_is_a_single_error_line() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
         let r = c.call(
             "run",
@@ -29,7 +29,7 @@ fn run_tool_missing_command_is_a_single_error_line() {
 /// 不用 `dir`：Git for Windows 的 usr\bin 里有同名的 GNU dir.exe，PATH 含它时会真的启动成功。
 #[test]
 fn run_shell_builtin_rejects_with_hint() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
         let code =
             r#"try { const r = await run("vol"); return "no error: " + r.code; } catch (e) { return e.message; }"#;

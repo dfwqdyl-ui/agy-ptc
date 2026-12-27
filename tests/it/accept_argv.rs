@@ -134,7 +134,7 @@ fn long_arg(units: usize) -> String {
 fn run_exe_argv_round_trips() {
     let args = tricky();
     let long = long_arg(32_000);
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
         let code = format!(
             r#"const dump = (args) => run(process.execPath, ["-e", {js}, "--", ...args]);
@@ -161,7 +161,7 @@ fn run_exe_argv_round_trips() {
 fn run_cmd_argv_round_trips_or_fails_loudly() {
     let cmd = dump_cmd();
     let args = tricky();
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
         let code = format!(
             r#"const cmd = {cmd};
@@ -205,7 +205,7 @@ fn run_cmd_enforces_exact_8191_char_boundary() {
     let dir = common::test_temp_dir("cmd-8191");
     let cmd = dir.join("ok.cmd");
     std::fs::write(&cmd, "@echo ok\r\n").unwrap();
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
         let code = format!(
             r#"
@@ -237,7 +237,7 @@ fn run_tool_argv_round_trips() {
     let long = long_arg(32_000);
     let cmd = dump_cmd();
     let cwd = common::repo_root().to_string_lossy().into_owned();
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
         let base = || vec!["node".to_string(), "-e".to_string(), DUMP_JS.to_string(), "--".to_string()];
         let argv: Vec<String> = base().into_iter().chain(args.iter().cloned()).collect();
@@ -279,7 +279,7 @@ fn pwsh_script_special_chars_round_trip() {
     let list = args.iter().map(|a| ps_quote(a)).collect::<Vec<_>>().join(", ");
     let script =
         format!("$a = @({list})\n\n# 空行与注释\n[Console]::Out.Write((ConvertTo-Json -InputObject $a -Compress))\n");
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
         let code = format!("return await pwsh({})", js_str(&script));
         let v = run_json(&mut c, &code);
@@ -303,7 +303,7 @@ fn bash_script_special_chars_round_trip() {
     args.extend(["$(whoami)", "${HOME}", "a\\nb", "!!", "~"].map(String::from));
     let list = args.iter().map(|a| sh_quote(a)).collect::<Vec<_>>().join(" ");
     let script = format!("set -e\nprintf '%s\\0' {list}\n");
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
         let code = format!("return await bash({})", js_str(&script));
         let v = run_json(&mut c, &code);
@@ -325,7 +325,7 @@ fn exit_cmd() -> PathBuf {
 #[test]
 fn nonzero_exit_codes_are_propagated() {
     let cmd = exit_cmd();
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
         let code = format!(
             r#"const node = (s) => run(process.execPath, ["-e", s]);
@@ -364,7 +364,7 @@ fn nonzero_exit_codes_are_propagated() {
 #[test]
 fn pwsh_and_bash_nonzero_exit_codes_are_propagated() {
     let (pwsh, bash) = (pwsh7().is_some(), git_bash().is_some());
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
         if pwsh {
             let v = run_json(
@@ -389,7 +389,7 @@ fn pwsh_and_bash_nonzero_exit_codes_are_propagated() {
 fn stderr_only_output_is_kept() {
     let cmd = exit_cmd();
     let (pwsh, bash) = (pwsh7().is_some(), git_bash().is_some());
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
         let code = format!(
             r#"const strip = (r) => [r.code, r.stdout, r.stderr];
@@ -438,7 +438,7 @@ fn stderr_only_output_is_kept() {
 #[test]
 fn program_stderr_is_not_dropped_on_success() {
     let cwd = common::repo_root().to_string_lossy().into_owned();
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
         let (text, _) = c.call_text(
             "run_code",
@@ -458,7 +458,7 @@ fn program_stderr_is_not_dropped_on_success() {
 #[test]
 fn launch_failures_are_reported() {
     let dir = common::test_temp_dir("accept-launch");
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
         let code = format!(
             r#"const tryRun = async (...a) => {{ try {{ const r = await run(...a); return "ran:" + r.code; }} catch (e) {{ return "threw:" + e.message; }} }};
@@ -526,7 +526,7 @@ fn run_on_a_plain_document_is_a_launch_failure_not_a_shell_open() {
     let dir = common::test_temp_dir("accept-doc");
     let txt = dir.join("not a program.txt");
     std::fs::write(&txt, "x").unwrap();
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
         let code = format!(
             r#"try {{ const r = await run({txt}, [], {{ timeoutMs: 5000 }}); return "ran:" + JSON.stringify(r); }}
@@ -591,7 +591,7 @@ fn return_value_and_console_are_not_swallowed() {
         ),
     ];
     let cwd = common::repo_root().to_string_lossy().into_owned();
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
         for (code, want, err) in cases {
             assert_eq!(

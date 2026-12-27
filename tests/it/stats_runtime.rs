@@ -37,7 +37,7 @@ fn read_jsonl_records(stats_dir: &Path) -> Vec<Value> {
 /// 全局未捕获异常（suspect + line）、事件循环耗尽 unfinished、写返回文件失败、非法 payload kind。
 #[test]
 fn runtime_boundary_attribution_syntax_user_uncaught_unfinished_and_result() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let root = temp_root("stats-rt-bounds");
         let stats_dir = root.join("stats");
         let temp_dir = root.join("ptc-temp");
@@ -195,7 +195,7 @@ return "cannot-write-me";"#,
 /// 包装成新 Error 归用户错误，且用户代码无法通过 Object.getOwnPropertySymbols/属性拷贝伪造。
 #[test]
 fn weakmap_prevents_forgery_and_distinguishes_rethrow_vs_wrap() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let root = temp_root("stats-rt-weakmap");
         let stats_dir = root.join("stats");
         let mut c =
@@ -273,7 +273,7 @@ throw forged;"#,
 /// 切片 2b：argv 与 helper 全部启动/参数/定位/I/O 错误码细分。
 #[test]
 fn helper_and_argv_error_codes_attributed_accurately() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let root = temp_root("stats-rt-helpers");
         let stats_dir = root.join("stats");
         let txt = root.join("plain.txt");
@@ -436,7 +436,7 @@ fn helper_and_argv_error_codes_attributed_accurately() {
 /// run 工具（argv 模式）不写出 helpers。
 #[test]
 fn run_code_reports_helper_stats_and_raw_helper_bytes() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let root = temp_root("stats-rt-counts");
         let stats_dir = root.join("stats");
         let missing_dir = root.join("no-such-dir");
@@ -576,7 +576,7 @@ return r.timedOut ? "timed-out" : "unexpected";"#,
 #[test]
 fn legacy_and_corrupt_meta_fields_degrade_gracefully() {
     let ver = env!("CARGO_PKG_VERSION");
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let root = temp_root("stats-rt-legacy");
         let stats_dir = root.join("stats");
         let fake_runtime = root.join("legacy-runtime.cjs");
@@ -864,7 +864,7 @@ fs.writeFileSync(p.metaPath, p.code);"#,
     let legacy = [meta(user, without("queued")).to_string(), meta(user, without("peakConcurrency")).to_string()];
     codes.extend(legacy.iter().map(String::as_str));
 
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let envs = [("AGY_PTC_RUNTIME", &*fake_runtime.to_string_lossy())];
         let out = run_and_collect("stats-rt-new-meta-out", h, &envs, &codes);
         for ((meta, sub, stash, helpers), (_, rec)) in cases.iter().zip(&out) {
@@ -887,7 +887,7 @@ fn concurrency_and_stash_gauges_flow_from_runtime_to_summary() {
     let queued = format!(
         "await Promise.all([1, 2, 3, 4, 5].map(() => run({node}, ['-e', 'setTimeout(() => {{}}, 200)']))); return 'ok';"
     );
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let root = temp_root("stats-rt-gauges");
         let (stats_dir, temp) = (root.join("stats"), root.join("temp"));
         fs::create_dir_all(&temp).unwrap();
@@ -1151,7 +1151,7 @@ fn hostile_error_getters_degrade_without_losing_the_result() {
         (format!("{} Promise.reject(e); {wait}", bad(&["name"])), "[error] Error: msg", "unattributed_uncaught"),
     ];
     let codes: Vec<&str> = cases.iter().map(|(c, ..)| c.as_str()).collect();
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let out = run_and_collect("stats-rt-getters", h, &[], &codes);
         for ((code, text_prefix, error_code), (text, rec)) in cases.iter().zip(&out) {
             assert!(text.starts_with(text_prefix), "{h:?} {code}\n{text}");

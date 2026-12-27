@@ -58,7 +58,7 @@ fn program_errors_carry_user_line_numbers() {
 /// 错误消息超出预算时按剩余预算截断，行号后缀保留；元数据只写一次，先写的错误不被后来的显式退出覆盖。
 #[test]
 fn long_error_keeps_line_and_first_status_wins() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
         let (text, is_error) = c.run_code("console.log(\"out\");\nthrow new Error(\"x\".repeat(20000));");
         assert!(is_error, "{h:?}: {text}");
@@ -75,7 +75,7 @@ fn long_error_keeps_line_and_first_status_wins() {
 /// 返回值格式：字符串原样；undefined 不输出；其他值紧凑 JSON；BigInt、循环引用降级为可读表示；Error 取消息。
 #[test]
 fn return_value_formats() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
         let cases: &[(&str, &str)] = &[
             (r#"return "a\n  b""#, "a\n  b"),
@@ -101,7 +101,7 @@ fn return_value_formats() {
 /// 显式 `process.exit()`：已打印的输出仍在；非零码追加 `[exit N]`，`isError` 为假；无输出时只有 `[exit N]`。
 #[test]
 fn explicit_process_exit() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
         let cases: &[(&str, &str)] = &[
             (r#"console.log("before"); process.exit(3); console.log("after")"#, "before\n[exit 3]"),
@@ -126,7 +126,7 @@ fn explicit_process_exit() {
 /// 先打印数 MB 再立即 `process.exit()`：尾部不丢，统计与实际输出一致。
 #[test]
 fn large_output_then_immediate_exit_keeps_tail() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
         let code = r#"
             const line = "x".repeat(1023) + "\n";
@@ -146,7 +146,7 @@ fn large_output_then_immediate_exit_keeps_tail() {
 /// （对照：显式 `process.exit(0)` 是干净结束，守护进程保留）。
 #[test]
 fn unfinished_program_is_an_error_and_kills_the_job() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let dir = common::test_temp_dir("unfinished");
         let _reaper = common::Reaper(dir.clone());
         let mut c = Client::connect(h);
@@ -188,7 +188,7 @@ fn unfinished_program_is_an_error_and_kills_the_job() {
 fn missing_or_old_node_gives_guidance() {
     let fake = common::fake_node();
     let sys32 = std::env::var("SystemRoot").map_or(PathBuf::from(r"C:\Windows"), PathBuf::from).join("System32");
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let missing = common::test_temp_dir("nonode").join("node.exe");
         let cases: Vec<(Spawn, &[&str])> = vec![
             // PATH 上没有 node.exe，也没设覆写
@@ -223,7 +223,7 @@ fn missing_or_old_node_gives_guidance() {
     }
     // 对照：覆写指向真实的 node 时正常执行
     let real = common::node_exe();
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect_with(h, Spawn::default().env("AGY_PTC_NODE", real.to_string_lossy()));
         assert_eq!(
             c.run_code("return process.versions.node.split('.')[0] >= 24"),
@@ -247,7 +247,7 @@ fn node_stderr_js(text: &str) -> String {
 #[test]
 fn node_stderr_is_attached_to_error_results() {
     let diag = node_stderr_js("NODE-DIAG\n");
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
         let (text, is_error) = c.run_code(&format!("{diag}\nthrow new Error('boom');"));
         assert_eq!((text.as_str(), is_error), ("[error] Error: boom（第 2 行）\nNODE-DIAG", true), "{h:?}");
@@ -267,7 +267,7 @@ fn node_stderr_is_attached_to_error_results() {
 /// D1：程序返回前留下的未处理拒绝按错误报告，不被当成正常完成。
 #[test]
 fn unhandled_rejection_before_return_is_an_error() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
         let (text, is_error) = c.run_code("Promise.reject(new Error('failed'));\nreturn 'ok';");
         assert_eq!((text.as_str(), is_error), ("[error] Error: failed（第 1 行）", true), "{h:?}");
@@ -293,7 +293,7 @@ fn missing_return_file_is_an_error_and_kills_the_job() {
         ver = common::js_str(env!("CARGO_PKG_VERSION"))
     );
     std::fs::write(&fake, js).unwrap();
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let _ = std::fs::remove_file(&pid_file);
         let mut c = Client::connect_with(h, Spawn::default().env("AGY_PTC_RUNTIME", fake.to_string_lossy()));
         let id = c.alloc_id();

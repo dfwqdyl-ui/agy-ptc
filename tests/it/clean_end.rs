@@ -115,7 +115,7 @@ const allDead = async (files) => {
 #[test]
 fn command_timeout_kills_only_its_tree_then_whole_job_at_end() {
     let other_js = "const fs = require('fs'); fs.writeFileSync(process.argv[1], String(process.pid)); const end = Date.now() + 15000; const wait = () => { if (fs.existsSync(process.argv[2])) { console.log('other done'); return; } if (Date.now() >= end) process.exit(1); setTimeout(wait, 15); }; wait();";
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         for (ending, want_tail) in [("return out", ""), ("console.log(out); process.exit(5)", "\n[exit 5]")] {
             let fx = Fixture::new("cmd-timeout");
             let _reaper = common::Reaper(fx.dir.clone());
@@ -190,7 +190,7 @@ fn command_timeout_kills_only_its_tree_then_whole_job_at_end() {
 /// 单条超时给 8 秒：孙进程必须在超时前起来，否则会和父进程一起被杀；原先给 3 秒，在 CI 上误报过。
 #[test]
 fn broken_chain_grandchild_survives_taskkill_but_not_the_end() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let fx = Fixture::new("broken-chain");
         let _reaper = common::Reaper(fx.dir.clone());
         let mut c = Client::connect(h);
@@ -227,7 +227,7 @@ fn broken_chain_grandchild_survives_taskkill_but_not_the_end() {
 /// 没设 `timeoutMs` 时不另起计时器；设了才有一个（对照）。`timeoutMs` 非法时报错。
 #[test]
 fn no_timer_without_timeout_ms() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
         let code = r#"
             const timers = () => process.getActiveResourcesInfo().filter((x) => x === "Timeout").length;
@@ -254,7 +254,7 @@ fn no_timer_without_timeout_ms() {
 /// 干净结束：被 await 的命令派生的守护进程照常保留（同一夹具在超时用例里被清理，互为对照）。
 #[test]
 fn clean_end_keeps_daemon_spawned_by_command() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let fx = Fixture::new("clean-daemon");
         let _reaper = common::Reaper(fx.dir.clone());
         let mut c = Client::connect(h);
@@ -276,7 +276,7 @@ fn clean_end_keeps_daemon_spawned_by_command() {
 /// 没 await 的命令在程序结束时被 Node 连带杀掉；它派生的守护进程按干净结束规则保留。设了 `timeoutMs` 也一样（计时随程序结束失效）。
 #[test]
 fn unawaited_command_is_killed_but_its_daemon_kept() {
-    for (h, opts) in Handshake::ALL.into_iter().flat_map(|h| [(h, ""), (h, ", { timeoutMs: 30000 }")]) {
+    for (h, opts) in Handshake::matrix().iter().copied().flat_map(|h| [(h, ""), (h, ", { timeoutMs: 30000 }")]) {
         let fx = Fixture::new("unawaited");
         let _reaper = common::Reaper(fx.dir.clone());
         let mut c = Client::connect(h);
@@ -304,7 +304,7 @@ fn unawaited_command_is_killed_but_its_daemon_kept() {
 /// Node 被强杀、元数据缺失：按不干净结束终止整个 Job（干净结束本该保留的守护进程也被杀）。
 #[test]
 fn node_killed_without_meta_kills_whole_job() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let fx = Fixture::new("node-killed");
         let _reaper = common::Reaper(fx.dir.clone());
         let mut c = Client::connect(h);
@@ -329,7 +329,7 @@ fn node_killed_without_meta_kills_whole_job() {
 #[test]
 fn pwsh_and_bash_honor_timeout_ms() {
     let require_all = std::env::var_os("AGY_PTC_TEST_REQUIRE_ALL").is_some();
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
         for (name, script) in [("pwsh", "Start-Sleep 30"), ("bash", "sleep 30")] {
             let code = format!(
@@ -357,7 +357,7 @@ fn pwsh_and_bash_honor_timeout_ms() {
 /// 程序在单条命令超时后把结果目录里的文件都清掉，结束时整个 Job 仍被终止（守护进程不被放生）。
 #[test]
 fn unclean_flag_does_not_depend_on_files_in_the_result_dir() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let temp = common::temp_root("unclean");
         let _reaper = common::Reaper(temp.to_path_buf());
         let mut c = connect_in(h, &temp, &[]);
@@ -425,7 +425,7 @@ fn taskkill_fallbacks_kill_the_command() {
         const r = await run(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { timeoutMs: 300 });
         const ms = Date.now() - t0;
         return { timedOut: r.timedOut, code: r.code, ms };"#;
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
         for (what, env, range) in &cases {
             let v = common::run_json(

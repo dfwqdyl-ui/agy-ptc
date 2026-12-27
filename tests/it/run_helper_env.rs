@@ -12,7 +12,7 @@ use common::{Client, Handshake};
 
 #[test]
 fn run_exe_returns_exit_code_and_output_without_throwing() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
         let code = r#"
             const ok = await run(process.execPath, ["-e", "console.log('out'); console.error('err')"]);
@@ -47,7 +47,7 @@ fn argv_dump_cmd(tag: &str) -> std::path::PathBuf {
 fn run_cmd_script_passes_special_args_verbatim_and_rejects_line_breaks() {
     let cmd = argv_dump_cmd("cmd");
     let tricky = json!(["a b", "q\"x", "100%", "^caret", "&|<>", "!bang!", "", "tail\\", "中文 [x]"]);
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
         let code = format!(
             r#"
@@ -78,7 +78,7 @@ fn run_cmd_script_passes_special_args_verbatim_and_rejects_line_breaks() {
 #[test]
 fn run_rejects_empty_executable() {
     let cwd = common::repo_root();
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
         let code = r#"try { await run("", []); return "no error"; } catch (e) { return e.message; }"#;
         let (text, is_error) = c.call_text("run_code", json!({ "code": code, "cwd": cwd.to_string_lossy() }));
@@ -93,7 +93,7 @@ fn run_rejects_empty_executable() {
 
 #[test]
 fn missing_executable_rejects() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
         let code = r#"try { await run("agy-ptc-no-such-program-xyz", ["a"]); return "no error"; } catch (e) { return e.message; }"#;
         let (text, is_error) =
@@ -105,7 +105,7 @@ fn missing_executable_rejects() {
 
 #[test]
 fn stdin_is_eof_immediately() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
         let code = r#"
             const t = Date.now();
@@ -120,7 +120,7 @@ fn stdin_is_eof_immediately() {
 
 #[test]
 fn concurrent_runs_with_promise_all() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
         let code = r#"
             const cmd = (tag, ms) => run(process.execPath, ["-e", `setTimeout(() => console.log("${tag}"), ${ms})`]);
@@ -188,7 +188,7 @@ fn commands_do_not_pop_up_windows() {
         ["conhost.exe", "openconsole.exe", "windowsterminal.exe", "cmd.exe", "node.exe", "ping.exe"];
     let cmd = common::test_temp_dir("win").join("ping.cmd");
     std::fs::write(&cmd, "@ping -n 3 127.0.0.1 >nul\r\n").unwrap();
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         // 服务端不带控制台启动（DETACHED_PROCESS），模拟 GUI 宿主；否则子进程会共用测试进程的控制台，看不出差别
         const DETACHED_PROCESS: u32 = 0x0000_0008;
         let mut c =
@@ -232,7 +232,7 @@ fn cwd_is_literal_and_relative_paths_follow_it() {
     let dir = common::test_temp_dir("cwd").join("中文 [a] {b} 空格 dir");
     std::fs::create_dir_all(&dir).unwrap();
     let want = dir.to_string_lossy().into_owned();
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let _ = std::fs::remove_file(dir.join("rel.txt"));
         let mut c = Client::connect(h);
         let code = r#"
@@ -253,7 +253,7 @@ fn run_cwd_option_overrides_program_cwd() {
     let base = common::test_temp_dir("runcwd");
     let sub = base.join("子 目录 [1]");
     std::fs::create_dir_all(&sub).unwrap();
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
         let code = format!(
             r#"const r = await run(process.execPath, ["-e", "console.log(process.cwd())"], {{ cwd: {sub} }});
@@ -268,7 +268,7 @@ fn run_cwd_option_overrides_program_cwd() {
 #[test]
 fn missing_cwd_is_an_error() {
     let missing = common::test_temp_dir("nocwd").join("does not exist [x]");
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
         let (text, is_error) = c.call_text("run_code", json!({ "code": "return 1", "cwd": missing.to_string_lossy() }));
         assert!(is_error, "{h:?}: {text}");
@@ -287,7 +287,7 @@ fn require_loads_builtins_and_modules_installed_under_cwd() {
     let m = dir.join("node_modules").join("localmod");
     std::fs::create_dir_all(&m).unwrap();
     std::fs::write(m.join("index.js"), "module.exports = { hello: () => 'from localmod' };\n").unwrap();
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
         let code = r#"return [require("node:path").sep, require("os").EOL.length, require("localmod").hello()]"#;
         let v = common::run_json(&mut c, json!({ "code": code, "cwd": dir.to_string_lossy() }));
@@ -297,7 +297,7 @@ fn require_loads_builtins_and_modules_installed_under_cwd() {
 
 #[test]
 fn default_env_is_injected_and_overrides_win() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect_with(h, common::Spawn::default().env("PAGER", "host-pager"));
         let code = r#"
             const keys = ["NO_COLOR", "PAGER", "GIT_PAGER", "GIT_TERMINAL_PROMPT"];
@@ -325,7 +325,7 @@ fn path_overrides_merge_case_insensitively_into_one_key() {
         std::fs::write(d.join(format!("{name}.cmd")), format!("@echo {name}\r\n")).unwrap();
     }
     let host_path = std::env::var("PATH").unwrap();
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
         let code = format!(
             r#"
@@ -356,7 +356,7 @@ fn path_overrides_merge_case_insensitively_into_one_key() {
 
 #[test]
 fn null_deletes_a_variable() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect_with(h, common::Spawn::default().env("AGY_T03_DEL", "x").env("AGY_T03_KEEP", "y"));
         let code = r#"
             const dump = "console.log(JSON.stringify([process.env.AGY_T03_DEL ?? null, process.env.AGY_T03_KEEP ?? null]))";
@@ -380,7 +380,7 @@ fn node_options_preload_is_kept_away_from_the_program_but_reaches_commands() {
     // NODE_OPTIONS 里双引号内的反斜杠是转义符：用正斜杠、不加引号（测试路径不含空格）
     let opts = format!("--require {}", preload.to_string_lossy().replace('\\', "/"));
     assert!(!opts[10..].contains(' '));
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect_with(h, common::Spawn::default().env("NODE_OPTIONS", opts.clone()));
         let code = r#"
             const child = await run(process.execPath, ["-e", "console.log(process.env.NODE_OPTIONS)"]);
@@ -408,7 +408,7 @@ fn bundled_runtime_works_without_installed_npm_packages() {
     let cmd = argv_dump_cmd("bundle-cmd");
     let code =
         format!(r#"const r = await run({cmd}, ["a b", "q\"x"]); return r.stdout.trim();"#, cmd = common::path_js(&cmd));
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let spawn = common::Spawn { exe: exe.clone(), default_runtime: false, ..common::Spawn::default() };
         let mut c = Client::connect_with(h, spawn);
         let (text, is_error) = c.call_text("run_code", json!({ "code": code, "cwd": dir.to_string_lossy() }));
@@ -425,7 +425,7 @@ fn native_command_starts_the_resolved_file() {
     std::fs::copy(common::fake_node(), dir.join("x.com")).unwrap(); // 什么都不输出
     let env = json!({ "PATH": format!("{};{}", dir.display(), sys32.display()), "PATHEXT": ".EXE;.COM" });
     let cwd = common::repo_root();
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
         let code = "const r = await run('x', ['/d', '/c', 'echo exe']); return r.stdout.trim();";
         assert_eq!(

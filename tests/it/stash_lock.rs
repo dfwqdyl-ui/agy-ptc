@@ -33,7 +33,7 @@ fn only_one_of_two_processes_gets_the_last_quota_slot() {
     let fill_keys = r#"for (let i = 0; i < 63; i++) store("k" + i, i);"#;
     // 每个值连引号 62 字节，合计上限 100
     let value = r#""x".repeat(60)"#;
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         for (what, env, prepare, committed) in
             [("键数", vec![], fill_keys, 64), ("字节", vec![("AGY_PTC_TEST_STASH_DIR_CAP_BYTES", "100")], "", 1)]
         {
@@ -57,7 +57,7 @@ fn only_one_of_two_processes_gets_the_last_quota_slot() {
 /// 写得再慢（远超 500 ms 的建锁宽限）也不会被夺锁：等待者一直等到它提交。
 #[test]
 fn slow_writer_keeps_its_lock() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Case::stash(h, "stash-slow", &[]);
         let a = c.start(&format!(r#"{} store("k", "a"); return String(process.pid);"#, hold_store("a")));
         c.wait_mark("a.in");
@@ -75,7 +75,7 @@ fn slow_writer_keeps_its_lock() {
 /// load 正开着键文件时另一进程覆盖它：覆盖等 load 读完，两边都不报错。读句柄停留的时间超过 store 改名的全部重试。
 #[test]
 fn overwrite_waits_for_an_open_reader() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Case::stash(h, "stash-reader", &[]);
         c.ok(r#"store("k", "old");"#);
         let a = c.start(
@@ -95,7 +95,7 @@ fn overwrite_waits_for_an_open_reader() {
 /// 放锁方停在关掉锁句柄之后，等别人接管并持有新锁再继续：它正常返回，且不影响新锁。
 #[test]
 fn releasing_never_touches_the_next_holders_lock() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Case::stash(h, "stash-release", &[]);
         let a = c.start(
             r#"let lockFd = null;
@@ -122,7 +122,7 @@ fn releasing_never_touches_the_next_holders_lock() {
 /// 持锁进程被强杀。回收者 b 已判定锁可回收、停在改名之前；c 先回收并持有新锁；放行 b 后它不能夺走 c 的锁（ABA）。
 #[test]
 fn late_reclaimer_cannot_steal_the_new_lock() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Case::stash(h, "stash-aba", &[]);
         c.ok(r#"store("k", "old");"#);
         crash_holding_lock(&mut c);
@@ -163,7 +163,7 @@ fn crash_holding_lock(c: &mut Case) {
 /// 进出临界区时排他创建、删除见证文件：同时有两个进程在锁内就会撞上。
 #[test]
 fn contending_reclaimers_never_enter_together() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Case::stash(h, "stash-stress", &[]);
         c.ok(r#"store("k", "old");"#);
         crash_holding_lock(&mut c);
@@ -198,7 +198,7 @@ fn contending_reclaimers_never_enter_together() {
 /// 建了锁目录、还没打开 owner 就死掉：500 ms 内当作别人正在建锁，之后可以回收。
 #[test]
 fn lock_without_owner_is_reclaimed_after_the_setup_window() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Case::stash(h, "stash-noowner", &[]);
         c.ok(r#"store("k", 1);"#);
         let dir = common::path_js(&c.stash_dir());
@@ -234,7 +234,7 @@ fn lock_wait_is_bounded_and_keeps_the_old_value() {
 /// 强杀残留的 `.t-*`、`.stale-*` 在 store 和删除时清理，只清超过 300 秒的。
 #[test]
 fn leftovers_of_killed_processes_are_swept() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         for op in [r#"store("k", 2)"#, r#"store("k", undefined)"#] {
             let mut c = Case::stash(h, "stash-sweep", &[]);
             c.ok(r#"store("k", 1);"#);

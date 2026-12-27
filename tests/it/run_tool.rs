@@ -61,7 +61,7 @@ fn stdout_and_stderr_merge_in_arrival_order() {
 #[test]
 fn nonzero_exit_appends_marker_and_is_not_an_error() {
     let cwd = common::repo_root();
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
         let cases: &[(&str, &str)] = &[
             ("process.stdout.write('partial'); process.exit(3)", "partial\n[exit 3]"),
@@ -85,7 +85,7 @@ fn launch_failure_is_an_error_without_line_number() {
     let script = dir.join("echo1.cmd");
     std::fs::write(&script, "@echo %~1\r\n").unwrap();
     let cwd = common::repo_root();
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
         // 找不到的命令直接按启动失败报错，不交给 cmd.exe：只有一行 [error]
         let (text, is_error) =
@@ -115,7 +115,7 @@ fn launch_failure_is_an_error_without_line_number() {
 #[test]
 fn invalid_argv_is_rejected() {
     let cwd = common::repo_root().to_string_lossy().into_owned();
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
         let cases: &[(Value, &str)] = &[
             (json!({ "cwd": cwd }), "[error] missing required parameter: argv"),
@@ -135,7 +135,7 @@ fn invalid_argv_is_rejected() {
 #[test]
 fn cwd_env_stdin_and_clamping() {
     let dir = common::test_temp_dir("run-tool-cwd");
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
         let script = "let n = 0; process.stdin.on('data', (b) => n += b.length).on('end', () => \
                       console.log(process.cwd(), process.env.AGY_T05, n))";
@@ -165,7 +165,7 @@ fn cwd_env_stdin_and_clamping() {
 /// 整段超时被强杀时，已输出的内容仍然返回。
 #[test]
 fn timeout_keeps_output_already_written() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
         let script = "require('fs').writeSync(1, 'started\\n'); setInterval(() => {}, 1000)";
         let t = std::time::Instant::now();
@@ -183,7 +183,7 @@ fn timeout_keeps_output_already_written() {
 fn missing_or_old_node_gives_guidance() {
     let fake = common::fake_node();
     let sys32 = std::env::var("SystemRoot").map_or(PathBuf::from(r"C:\Windows"), PathBuf::from).join("System32");
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let missing = common::test_temp_dir("run-tool-nonode").join("node.exe");
         let cases: Vec<(Spawn, &[&str])> = vec![
             (
@@ -214,7 +214,7 @@ fn missing_or_old_node_gives_guidance() {
 #[test]
 fn passthrough_decoding() {
     let cwd = common::repo_root();
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
         // "中文" 的 GBK 编码
         let script = "process.stdout.write(Buffer.from([0xd6, 0xd0, 0xce, 0xc4, 0x0a]))";

@@ -14,7 +14,7 @@ use common::{Client, Handshake, Spawn, pid_in, text_of, wait_until};
 /// 整段超时：返回已采集的输出和 `[timeout after Ns]`，isError 为真，且在截止时间后 2 秒内返回。
 #[test]
 fn timeout_returns_collected_output_and_marker() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
         let code = r#"console.log("before"); await new Promise((r) => setTimeout(r, 60000)); console.log("after");"#;
         let t0 = Instant::now();
@@ -105,7 +105,7 @@ fn assert_all_gone(h: Handshake, procs: &[Tracked], within: Duration, what: &str
 /// 整段超时时整个进程树被清除（包括断链的 cmd 孙进程和 detached 进程）。
 #[test]
 fn timeout_kills_whole_process_tree() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let tree = Tree::new(&common::test_temp_dir("timeout-tree"));
         let mut c = Client::connect(h);
         let id = c.alloc_id();
@@ -126,7 +126,7 @@ fn timeout_kills_whole_process_tree() {
 #[test]
 fn timeout_ms_is_clamped_and_noted() {
     let cwd = common::repo_root().to_string_lossy().into_owned();
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
         let call = |c: &mut Client, args| common::text_of(&c.call("run_code", args, Duration::from_secs(30)));
         assert_eq!(
@@ -173,7 +173,7 @@ fn cancel_kills_tree_and_sends_no_response() {
 /// 测试专用命名 Job 下，它们都属于本次执行的 Job（不会经 libuv 内部 Job 的静默脱离逃出）。
 #[test]
 fn killing_agy_ptc_cleans_up_tree_in_execution_job() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let tree = Tree::new(&common::test_temp_dir("kill-tree"));
         let prefix = format!("agy-ptc-test08-{}-{:?}", std::process::id(), h);
         let mut c = Client::connect_with(h, Spawn::default().env("AGY_PTC_TEST_JOB_NAME_PREFIX", prefix.clone()));
@@ -213,7 +213,7 @@ fn track_probe(h: Handshake, gate: &Path) -> Tracked {
 /// A1：首次调用的 Node 版本探测卡住时，取消立即生效：探测进程被终止、请求不发响应，后续调用照常（槽位已释放）。
 #[test]
 fn cancel_during_node_version_probe_kills_probe_and_frees_slot() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let dir = common::test_temp_dir("probe-cancel");
         let _reaper = common::Reaper(dir.clone());
         let gate = dir.join("hang");
@@ -236,7 +236,7 @@ fn cancel_during_node_version_probe_kills_probe_and_frees_slot() {
 /// 截止时间取 3 秒：假 node 每次运行测试都会新编译，首次启动加上并行用例争抢，1 秒内可能还没写出 pid 就被终止。
 #[test]
 fn node_version_probe_obeys_the_call_deadline() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let dir = common::test_temp_dir("probe-deadline");
         let _reaper = common::Reaper(dir.clone());
         let gate = dir.join("hang");
@@ -261,7 +261,7 @@ fn node_version_probe_obeys_the_call_deadline() {
 /// 假 node 先睡 1.5 秒再写 pid 并卡住；它若活过了 1 秒的截止时间，pid 文件会在之后出现。
 #[test]
 fn node_version_probe_slower_than_the_deadline_is_killed() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let dir = common::test_temp_dir("probe-slow");
         let _reaper = common::Reaper(dir.clone());
         let gate = dir.join("hang");

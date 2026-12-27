@@ -148,7 +148,7 @@ fn write_cases(dir: &Path, cases: &[Case]) -> Vec<PathBuf> {
 #[test]
 fn program_output_of_tricky_bytes_is_spilled_exactly() {
     let cases = cases();
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let temp = common::test_temp_dir("accept-out");
         let _rm = common::TempRoot(temp.clone());
         let files = write_cases(&temp, &cases);
@@ -171,7 +171,7 @@ fn program_output_of_tricky_bytes_is_spilled_exactly() {
 #[test]
 fn run_tool_passthrough_of_tricky_bytes_is_spilled_exactly() {
     let cases = cases();
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let temp = common::test_temp_dir("accept-out-run");
         let _rm = common::TempRoot(temp.clone());
         let files = write_cases(&temp, &cases);
@@ -197,7 +197,7 @@ fn run_tool_passthrough_of_tricky_bytes_is_spilled_exactly() {
 fn large_return_value_is_not_cleaned_and_tail_is_exact() {
     let unit = "\x1b[31m红\x1b[0m\r😀𠀀\0 x\n";
     let ret = unit.repeat(80 * 1024 / unit.len() + 10) + "终点😀";
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let temp = common::test_temp_dir("accept-out-ret");
         let _rm = common::TempRoot(temp.clone());
         let mut c = connect_in(h, &temp, &[]);
@@ -222,7 +222,7 @@ fn large_return_value_is_not_cleaned_and_tail_is_exact() {
 #[test]
 fn small_tricky_text_is_inline_and_exact() {
     let cases = ["中文 😀👨‍👩‍👧𠀀\n第二行", "a\0b\0c", "只有一行没有换行", "\u{FEFF}BOM 开头\n", "tab\there\n"];
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let temp = common::test_temp_dir("accept-out-small");
         let _rm = common::TempRoot(temp.clone());
         let mut c = connect_in(h, &temp, &[]);
@@ -254,7 +254,7 @@ const CN_DIR: &str = "中文 目录 a&b (x) 😀";
 fn chinese_and_spaces_in_cwd_env_and_file_names() {
     let pwsh = pwsh7().is_some();
     let bash = git_bash().is_some();
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         // 临时根本身也含中文和空格：落盘路径、bash 临时脚本路径都在它下面
         let temp = common::test_temp_dir("accept-cn").join("临时 根");
         std::fs::create_dir_all(&temp).unwrap();

@@ -60,7 +60,7 @@ fn locates_git_bash_from_git_on_path_at_any_depth() {
         .filter(|d| d.join("git.exe").is_file())
         .collect();
     assert!(dirs.len() >= 2, "expected git.exe at two depths under {}", root.display());
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
         for d in &dirs {
             // System32 排在 git 目录前面：那里的 bash.exe 不能被选中
@@ -88,7 +88,7 @@ fn registry_root() -> Option<PathBuf> {
 fn falls_back_to_registry_then_common_install_paths() {
     let Some(root) = git_root() else { return };
     let fake = common::test_temp_dir("bash-fake");
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
         match registry_root() {
             Some(reg) => {
@@ -133,7 +133,7 @@ fn missing_git_bash_never_falls_back_to_wsl_and_override_wins() {
         const r = await run(process.execPath, ["-e", "console.log('still works')"]);
         return { err, out, run: r.stdout };
     "#;
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
         let none = locate_env(&fake, &[&system32()], false);
         let v = common::run_json(&mut c, (code, none.clone()));
@@ -177,7 +177,7 @@ fn runs_without_profile_and_accepts_crlf() {
     // 它只有在换行被统一成 LF 后才会断成两行
     let crlf =
         "x=1\r\nif [ \"$x\" = 1 ]; then\r\n  echo \"ok:$x\"\r\nfi\r\nprintf '%s|' a\\\r\nb\r\necho one\recho two\r\n";
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
         let code = format!(
             r#"
@@ -209,7 +209,7 @@ fn temp_script_is_removed_and_opts_pass_through() {
     let cwd = cwd_base.join("目录 [a] 空格");
     std::fs::create_dir_all(&cwd).unwrap();
     let scripts = temp.join("bash-scripts");
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect_with(h, Spawn::default().env("AGY_PTC_TEST_TEMP_DIR", temp.to_string_lossy()));
         let code = format!(
             r#"
@@ -298,7 +298,7 @@ fn bash_without_console_host_runs_hidden() {
     const DETACHED_PROCESS: u32 = 0x0000_0008;
     let dir = common::test_temp_dir("bash-win");
     let marker = dir.join("ran.txt");
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let _ = std::fs::remove_file(&marker);
         let mut c = Client::connect_with(h, Spawn { creation_flags: DETACHED_PROCESS, ..Spawn::default() });
         let before = windows::visible();
@@ -340,7 +340,7 @@ fn bash_does_not_source_bash_env() {
     let rc = dir.join("rc.sh");
     std::fs::write(&rc, "echo BASHENV-SOURCED\n").unwrap();
     let rc = rc.to_string_lossy().replace('\\', "/");
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
         let code = "const r = await bash('echo hi'); return r.stdout + r.stderr;";
         for env in [json!({ "BASH_ENV": rc }), json!({})] {
@@ -371,7 +371,7 @@ fn bash_preserves_env_var_while_stripping_bash_env() {
     let rc = dir.join("rc.sh");
     std::fs::write(&rc, "echo BASHENV-SOURCED\n").unwrap();
     let rc = rc.to_string_lossy().replace('\\', "/");
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
         let code = format!(
             r#"const r = await bash('printf "%s|%s" "${{ENV-unset}}" "${{BASH_ENV-unset}}"', {{ env: {{ ENV: "kept-env", BASH_ENV: {} }} }}); return [r.code, r.stdout, r.stderr];"#,

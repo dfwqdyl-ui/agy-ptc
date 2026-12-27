@@ -36,7 +36,7 @@ fn read_jsonl_records(stats_dir: &Path) -> Vec<Value> {
 /// return_truncated/error_truncated，以及 clamped 与半途解析失败不保留半途 clamped。
 #[test]
 fn output_metrics_and_clamped_semantics() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let root = temp_root("stats-out-metrics");
         let stats_dir = root.join("stats");
         let temp_ok = root.join("temp-ok");
@@ -179,7 +179,7 @@ fn output_metrics_and_clamped_semantics() {
 /// 探测期被总 deadline 抢占记 timeout + stage=node_probe；执行期超时记 timeout + stage=pump。
 #[test]
 fn queue_and_exec_timing_and_timeouts() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let root = temp_root("stats-timing");
         let stats_dir = root.join("stats");
         let gate = root.join("hold.flag");
@@ -255,7 +255,7 @@ fn supervisor_node_runtime_cwd_and_spawn_attribution() {
     let fake_node = common::fake_node();
     let sys32 = PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into())).join("System32");
 
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let root = temp_root("stats-sup-paths");
         let stats_dir = root.join("stats");
 
@@ -475,7 +475,7 @@ fn cwd_contract_validation_short_circuits_before_supervisor_and_file_cwd_hits_re
         Value::Object(obj)
     };
 
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         // 1. 双工具全套非法 cwd + 多错优先级 + fake_node 挂起夹具（证明不触发 Node 版本探测）
         let root = temp_root("cwd-contract-matrix");
         let stats_dir = root.join("stats");
@@ -621,7 +621,7 @@ fn cwd_contract_validation_short_circuits_before_supervisor_and_file_cwd_hits_re
 #[test]
 fn node_probe_5s_timeout_maps_to_env_setup() {
     let fake_node = common::fake_node();
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let root = temp_root("stats-probe-timeout");
         let stats_dir = root.join("stats");
         let mut c = Client::connect_with(
@@ -739,7 +739,7 @@ process.stdin.on('data', (c) => (d += c)).on('end', () => {{
     );
     fs::write(&fake_rt, js).unwrap();
 
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let root = temp_root("stats-meta-proto");
         let stats_dir = root.join("stats");
         let mut c = Client::connect_with(
@@ -863,7 +863,7 @@ process.exit(0);
     let crash_no_stdin = rt_dir.join("crash-no-stdin.cjs");
     fs::write(&crash_no_stdin, "process.exit(1);\n").unwrap();
 
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let root = temp_root("stats-pump-flags");
         let stats_dir = root.join("stats");
         let node_js = common::path_js(&common::node_exe());

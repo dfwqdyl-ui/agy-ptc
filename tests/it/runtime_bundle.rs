@@ -31,7 +31,7 @@ fn runtime_next_to_exe_is_used_by_default() {
     let exe = dir.join("agy-ptc.exe");
     std::fs::copy(common::exe_path(), &exe).unwrap();
     std::fs::copy(common::runtime_path(), dir.join("agy-ptc-runtime.cjs")).unwrap();
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect_with(h, Spawn { exe: exe.clone(), default_runtime: false, ..Spawn::default() });
         assert_eq!(c.run_code(r#"return "ok""#), ("ok".to_string(), false), "{h:?}");
     }
@@ -42,7 +42,7 @@ fn missing_runtime_is_an_error() {
     let dir = common::test_temp_dir("noruntime");
     let exe = dir.join("agy-ptc.exe");
     std::fs::copy(common::exe_path(), &exe).unwrap();
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect_with(h, Spawn { exe: exe.clone(), default_runtime: false, ..Spawn::default() });
         let (text, is_error) = c.run_code(r#"return "ok""#);
         assert!(is_error, "{h:?}: {text}");
@@ -63,7 +63,7 @@ fs.writeFileSync(p.metaPath, JSON.stringify({ status: 'completed', runtimeVersio
 "#,
     )
     .unwrap();
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect_with(h, Spawn::default().env("AGY_PTC_RUNTIME", fake.to_string_lossy()));
         let (text, is_error) = c.run_code(r#"return "ok""#);
         assert!(is_error, "{h:?}: {text}");
@@ -91,7 +91,7 @@ fs.writeFileSync(p.metaPath, JSON.stringify({ status: 'completed', runtimeVersio
     )
     .unwrap();
     let expected_cwd = std::fs::canonicalize(&user_cwd).unwrap();
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let spawn =
             Spawn { default_runtime: false, ..Spawn::default() }.current_dir(&server_dir).env("AGY_PTC_RUNTIME", rel);
         let mut c = Client::connect_with(h, spawn);

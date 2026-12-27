@@ -1455,7 +1455,7 @@ fn run_code_json(c: &mut Client, code: &str, cwd: &Path) -> Value {
 fn pwsh_preamble_is_in_effect() {
     let Some(_) = common::pwsh7() else { return };
     let temp = common::temp_root("replay-preamble");
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = connect(h, &build_under_test());
         let code = r#"const r = await pwsh("[Console]::OutputEncoding.WebName; $OutputEncoding.WebName; [Console]::InputEncoding.WebName; '中文' | node -e \"process.stdin.on('data', d => process.stdout.write(d.toString('hex')))\"");
             return { code: r.code, lines: r.stdout.split(/\r?\n/), stderr: r.stderr };"#;
@@ -1488,7 +1488,7 @@ fn argv_reaches_child_verbatim() {
         "line\nbreak",
     ];
     let want = serde_json::to_string(&tricky).unwrap() + "\n";
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = connect(h, &build_under_test());
         let mut argv = vec!["node".to_string(), script.to_string_lossy().into_owned()];
         argv.extend(tricky.iter().map(|s| s.to_string()));
@@ -1510,7 +1510,7 @@ fn argv_reaches_child_verbatim() {
 fn overlong_pwsh_script_is_rejected() {
     let Some(_) = common::pwsh7() else { return };
     let temp = common::temp_root("replay-overlong");
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = connect(h, &build_under_test());
         let code = r#"const body = (n) => "'" + "x".repeat(n) + "'.Length";
             const ok = await pwsh(body(10000));
@@ -1585,7 +1585,7 @@ fn spill_over_hard_cap_keeps_raw_prefix_and_note() {
     assert!(a.stdout.len() > CAP * 4, "{}", a.stdout.len());
     let mut build = build_under_test();
     build.env.push(("AGY_PTC_TEST_SPILL_CAP_BYTES".into(), CAP.to_string()));
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = connect(h, &build);
         let (body, is_error) = common::text_of(&c.call("run", json!({ "argv": argv, "cwd": rb }), CASE_WATCHDOG));
         assert!(!is_error && body.len() <= DEFAULT_BUDGET, "{h:?}: {body}");

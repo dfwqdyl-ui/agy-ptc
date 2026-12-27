@@ -126,7 +126,7 @@ fn promise_all_big_outputs_in_one_call() {
     }
     let _g = HEAVY.lock().unwrap_or_else(|e| e.into_inner());
     const N: usize = 16;
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let fx = Fixture::new("accept-conc-one");
         let _rm = common::TempRoot(fx.dir.clone());
         let mut c = Client::connect_with(h, Spawn::default().env("AGY_PTC_TEST_TEMP_DIR", fx.dir.to_string_lossy()));
@@ -170,7 +170,7 @@ fn concurrent_calls_each_with_promise_all_big_outputs() {
     let _g = HEAVY.lock().unwrap_or_else(|e| e.into_inner());
     const N: usize = 8;
     const CALLS: usize = 5;
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let fx = Fixture::new("accept-conc-many");
         let _rm = common::TempRoot(fx.dir.clone());
         let mut c = Client::connect_with(h, Spawn::default().env("AGY_PTC_TEST_TEMP_DIR", fx.dir.to_string_lossy()));

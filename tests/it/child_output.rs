@@ -57,7 +57,7 @@ fn pid_of(pid_file: &Path) -> Tracked {
 /// 子进程打印后派生孙进程占住 stdout/stderr 睡 20 秒：run() 在 1.5 秒内返回，输出不丢，孙进程还活着（管道确实被占着）。
 #[test]
 fn run_returns_soon_when_a_grandchild_holds_the_pipes() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let dir = common::test_temp_dir("orphan-quiet");
         let _reaper = common::Reaper(dir.clone());
         let pid_file = dir.join("holder.pid");
@@ -80,7 +80,7 @@ fn run_returns_soon_when_a_grandchild_holds_the_pipes() {
 /// 占管道的孙进程一直在写：静默计时不断重置，子进程退出后最多再等 1 秒就断开读端。
 #[test]
 fn run_stops_waiting_one_second_after_exit_even_if_output_continues() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let dir = common::test_temp_dir("orphan-noisy");
         let _reaper = common::Reaper(dir.clone());
         let pid_file = dir.join("holder.pid");
@@ -102,7 +102,7 @@ fn run_stops_waiting_one_second_after_exit_even_if_output_continues() {
 /// 主进程退出的瞬间吐出数 MB 输出：run() 拿到完整的输出，结尾不丢。
 #[test]
 fn run_keeps_the_tail_of_output_written_right_before_exit() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
         let child = "process.stdout.write('x'.repeat(4 * 1024 * 1024) + 'END'); process.exit(0)";
         let v = common::run_json(
@@ -116,7 +116,7 @@ fn run_keeps_the_tail_of_output_written_right_before_exit() {
 /// 程序派生的进程占住 Node 自己的 stdout/stderr：监管侧在 Node 退出后排空，整个调用约 1.5 秒内干净返回。
 #[test]
 fn call_returns_soon_when_a_program_child_holds_node_stdout() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let dir = common::test_temp_dir("node-orphan");
         let _reaper = common::Reaper(dir.clone());
         let mut c = Client::connect(h);
@@ -145,7 +145,7 @@ fn call_returns_soon_when_a_program_child_holds_node_stdout() {
 /// 程序退出的瞬间往 Node 的 stdout 吐出数 MB：监管侧读到结尾，统计的总字节数完整。
 #[test]
 fn node_output_written_right_before_exit_is_not_lost() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
         let code = "process.stdout.write('x'.repeat(4 * 1024 * 1024) + '\\nEND-MARK\\n'); process.exit(0)";
         // 显式 process.exit 的结果判定归 ticket 02，这里只看输出流是否完整，不断言 isError
@@ -171,7 +171,7 @@ fn default_capture_cap_is_32_mib_and_cannot_be_raised() {
 
 #[test]
 fn gbk_output_is_decoded_and_utf8_is_returned_as_is() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
         // "中文 ok" 的 GBK 字节；stderr 是 UTF-8 中文，两路各自判定
         let gbk = run_node(
@@ -190,7 +190,7 @@ fn gbk_output_is_decoded_and_utf8_is_returned_as_is() {
 /// 超出部分照样读走（子进程正常退出）；stdout 与 stderr 合计计入上限。
 #[test]
 fn utf8_output_over_capture_cap_is_truncated_without_garbling_the_tail() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect_with(h, Spawn::default().env(CAP, "65536"));
         let big = run_node("process.stdout.write('中'.repeat(200000)); process.stderr.write('E'.repeat(1000))");
         let both = run_node(
@@ -225,7 +225,7 @@ fn utf8_output_over_capture_cap_is_truncated_without_garbling_the_tail() {
 /// 程序用一个反复忙等的定时器卡住事件循环，命令退出前一次性写出一大段输出，检查结尾还在。
 #[test]
 fn orphan_timer_does_not_drop_pending_tail_when_event_loop_is_blocked() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
         let code = r#"
             const results = [];
@@ -250,7 +250,7 @@ fn orphan_timer_does_not_drop_pending_tail_when_event_loop_is_blocked() {
 /// E2：同一程序里并发的命令共享采集总额度：总量不超过额度，超出的调用置 truncated；结束的调用归还额度。
 #[test]
 fn concurrent_commands_share_a_total_capture_budget() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
         let code = r#"
             const one = () => run(process.execPath, ["-e", "process.stdout.write('x'.repeat(800)); setTimeout(() => {}, 500)"]);

@@ -114,7 +114,7 @@ return {{
         abs = path_js(&abs_file),
     );
 
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
         let v = call_json(&mut c, &work, &code);
         assert_eq!(v["rel"], "rel:leaf-ok", "{h:?}: {v}");
@@ -171,7 +171,7 @@ fn module_resolution_isolation_and_chdir() {
     fs::create_dir_all(&other).unwrap();
     fs::write(other.join("target.mjs"), "export const src = 'CHDIR_OK';\n").unwrap();
 
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect_with(h, Spawn::default().env("AGY_PTC_RUNTIME", copied_rt.to_string_lossy()));
 
         // 目标存在时命中 cwd 而非运行时旁干扰项
@@ -211,7 +211,7 @@ fn warning_isolation_matches_native_node() {
     fs::write(root.join("b.mjs"), "export const b = 2;\n").unwrap();
 
     const LOADER_WARN: &str = "vm.USE_MAIN_CONTEXT_DEFAULT_LOADER";
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
 
         // 单次成功路径
@@ -339,7 +339,7 @@ const result = { events, logs, getterAccess, proxyAccess, getterThrowAccess };
     assert_eq!(log_code(&native_json, "bad-obj-code"), "ERR_INVALID_ARG_TYPE");
 
     let run_probe = format!("await import('./a.mjs');\n{probe_body}\nreturn JSON.stringify(result);");
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
         let (text, is_error) = call_code(&mut c, &root, &run_probe);
         assert!(!is_error, "{h:?}: {text}");
@@ -374,7 +374,7 @@ fn line_numbers_and_async_attribution_boundaries() {
         }
     }
 
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let stats_dir = root.join(format!("stats-{h:?}"));
         let mut c =
             Client::connect_with(h, Spawn::default().env("AGY_PTC_TEST_STATS_DIR", stats_dir.to_string_lossy()));
@@ -512,7 +512,7 @@ fn line_numbers_and_async_attribution_boundaries() {
 #[test]
 fn stack_trace_limit_is_safe_and_user_writable() {
     let root = temp_root("dyn-import-limit");
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
         let v = call_json(
             &mut c,

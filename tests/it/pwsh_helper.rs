@@ -35,7 +35,7 @@ line three
 ($text -split "`n").Count
 $PSVersionTable.PSVersion.Major
 "#;
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
         let code = format!("return await pwsh({});", common::js_str(script));
         let v = common::run_json(&mut c, &code);
@@ -55,7 +55,7 @@ fn failures_are_not_swallowed_into_zero() {
     if pwsh7().is_none() {
         return;
     }
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
         let code = r#"
             const cases = {
@@ -106,7 +106,7 @@ fn chinese_round_trips_between_pwsh_and_native_programs() {
     if pwsh7().is_none() {
         return;
     }
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
         let v = common::run_json(&mut c, chinese_round_trip_code());
         assert_eq!(
@@ -124,7 +124,7 @@ fn pwsh_path_override_and_missing_pwsh() {
     let windir = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
     let ps51 = PathBuf::from(windir).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
     assert!(ps51.is_file(), "{}", ps51.display());
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect_with(h, common::Spawn::default().env("AGY_PTC_PWSH", missing.to_string_lossy()));
         let code = r#"
             let err = null;
@@ -155,7 +155,7 @@ fn locate_pwsh_ignores_relative_path_entries() {
     std::fs::create_dir_all(&cwd).unwrap();
     // 放置一个非有效的伪造 pwsh.exe：若误命中会触发 spawn 失败而非 pwsh_not_found
     std::fs::write(cwd.join("pwsh.exe"), b"not-a-valid-executable").unwrap();
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
         let code = r#"
             try { await pwsh("Write-Output 'WRONG'"); return "NO_ERROR"; }
@@ -186,7 +186,7 @@ fn overlong_script_is_rejected_with_a_clear_error() {
     if pwsh7().is_none() {
         return;
     }
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
         let code = r##"
             const script = (n) => "#" + "中".repeat(n - 1);
@@ -268,7 +268,7 @@ fn pwsh_without_console_host_runs_hidden_and_keeps_utf8() {
         ["conhost.exe", "openconsole.exe", "windowsterminal.exe", "pwsh.exe", "node.exe", "ping.exe"];
     const DETACHED_PROCESS: u32 = 0x0000_0008;
     let marker = common::test_temp_dir("pwsh-win").join("ran.txt");
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let _ = std::fs::remove_file(&marker);
         let mut c =
             Client::connect_with(h, common::Spawn { creation_flags: DETACHED_PROCESS, ..common::Spawn::default() });
@@ -323,7 +323,7 @@ fn pwsh_opts_env_cwd_and_stdin_eof() {
     }
     let dir = common::test_temp_dir("pwsh-opts").join("目录 [a] 空格");
     std::fs::create_dir_all(&dir).unwrap();
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
         let code = format!(
             r#"const r = await pwsh("$env:AGY_T06_X; (Get-Location).ProviderPath; [Console]::In.ReadToEnd().Length; $env:NO_COLOR",
@@ -343,7 +343,7 @@ fn pwsh_opts_env_cwd_and_stdin_eof() {
 fn utf8_preamble_fixes_pipe_encoding_on_windows_powershell() {
     let windir = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
     let ps51 = PathBuf::from(windir).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect_with(h, common::Spawn::default().env("AGY_PTC_PWSH", ps51.to_string_lossy()));
         let code = r#"
             const node = process.execPath.replace(/'/g, "''");

@@ -241,7 +241,7 @@ fn soak_mixed_calls_leave_no_residue_and_bounded_growth() {
     if !heavy("浸泡测试") {
         return;
     }
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let fx = Fixture::new("accept-soak");
         let _reaper = MarkedReaper(fx.base.clone());
         let mut c = Client::connect(h);
@@ -299,7 +299,7 @@ fn soak_mixed_calls_leave_no_residue_and_bounded_growth() {
 /// 断链孙进程、detached 进程——都被操作系统经 Job 清理；排队中的程序始终没有运行。
 #[test]
 fn killing_agy_ptc_mid_calls_cleans_every_tree() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let fx = Fixture::new("accept-kill");
         let _reaper = MarkedReaper(fx.base.clone());
         let mut c = Client::connect_with(h, Spawn::default().env("AGY_PTC_MAX_CONCURRENCY", "4"));

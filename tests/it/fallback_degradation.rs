@@ -12,7 +12,7 @@ const FALLBACK_HINT: &str = "fallback: use native run_command";
 #[test]
 fn missing_node_suggests_native_fallback_and_keeps_server_alive() {
     let missing = common::test_temp_dir("fb-nonode").join("node.exe");
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect_with(h, Spawn::default().env("AGY_PTC_NODE", missing.to_string_lossy()));
         let (text, is_error) = c.run_code("return 1");
         assert!(is_error && text.starts_with("[error] "), "{h:?}: {text}");
@@ -28,7 +28,7 @@ fn missing_node_suggests_native_fallback_and_keeps_server_alive() {
 #[test]
 fn missing_runtime_suggests_native_fallback() {
     let missing = common::test_temp_dir("fb-nort").join("agy-ptc-runtime.cjs");
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect_with(h, Spawn::default().env("AGY_PTC_RUNTIME", missing.to_string_lossy()));
         let (text, is_error) = c.run_code("return 1");
         assert!(is_error && text.starts_with("[error] "), "{h:?}: {text}");
@@ -43,7 +43,7 @@ fn missing_pwsh_and_system_dir_bash_suggest_native_fallback() {
         .map_or_else(|_| PathBuf::from(r"C:\Windows"), PathBuf::from)
         .join("System32")
         .join("bash.exe");
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c_pwsh = Client::connect_with(h, Spawn::default().env("AGY_PTC_PWSH", missing_pwsh.to_string_lossy()));
         let (text, is_error) = c_pwsh.run_code(r#"await pwsh("Write-Output 1")"#);
         assert!(is_error && text.starts_with("[error] "), "{h:?}: {text}");
@@ -59,7 +59,7 @@ fn missing_pwsh_and_system_dir_bash_suggest_native_fallback() {
 #[test]
 fn user_syntax_error_and_missing_command_do_not_suggest_native_fallback() {
     let cwd = common::repo_root().to_string_lossy().into_owned();
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
 
         let (text, is_error) = c.run_code("const x = ;");
@@ -80,7 +80,7 @@ fn user_syntax_error_and_missing_command_do_not_suggest_native_fallback() {
 #[test]
 fn timeout_is_isolated_and_session_remains_healthy() {
     let cwd = common::repo_root().to_string_lossy().into_owned();
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
         let (text, is_error) = c.call_text(
             "run_code",
@@ -99,7 +99,7 @@ fn timeout_is_isolated_and_session_remains_healthy() {
 fn pwsh_not_found_keeps_fallback_hint_before_line_number_under_tiny_budget() {
     let cwd = common::repo_root().to_string_lossy().into_owned();
     let long_missing = format!(r"C:\{}\pwsh.exe", "missing_dir_".repeat(50));
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect_with(h, Spawn::default().env("AGY_PTC_PWSH", &long_missing));
         let (text, is_error) = c.call_text(
             "run_code",
@@ -122,7 +122,7 @@ fn crashed_runtime_with_long_multiline_stderr_keeps_fallback_hint_under_tiny_bud
     let fake_rt = dir.join("crash-runtime.cjs");
     std::fs::write(&fake_rt, "process.stderr.write(('crash-detail-line\\n').repeat(60));\nprocess.exit(1);\n").unwrap();
     let cwd = common::repo_root().to_string_lossy().into_owned();
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect_with(h, Spawn::default().env("AGY_PTC_RUNTIME", fake_rt.to_string_lossy()));
         let (text, is_error) = c.call_text(
             "run_code",

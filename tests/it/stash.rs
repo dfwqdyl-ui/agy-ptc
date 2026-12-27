@@ -36,7 +36,7 @@ fn values_survive_across_calls_and_can_be_deleted() {
 /// 键区分大小写，Windows 保留名可用；非法键一律拒绝。
 #[test]
 fn keys_are_case_sensitive_and_validated() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Case::stash(h, "stash-keys", &[]);
         c.ok(
             r#"for (const k of ["Foo", "foo", "NUL", "nul", "CON", "COM1", "a..b", "-", "_x.json", "x".repeat(64)]) store(k, k);"#,
@@ -54,7 +54,7 @@ fn keys_are_case_sensitive_and_validated() {
 /// `toJSON()` 在锁外执行：里面再 store/load、或耗时很久，都不会死锁。
 #[test]
 fn to_json_may_be_slow_and_reenter_the_stash() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Case::stash(h, "stash-tojson", &[]);
         let v = c.json(
             r#"store("inner", 0);
@@ -73,7 +73,7 @@ fn quotas_reject_without_touching_old_values() {
         ("AGY_PTC_TEST_STASH_DIR_CAP_BYTES", "100"),
         ("AGY_PTC_TEST_STASH_MAX_KEYS", "3"),
     ];
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Case::stash(h, "stash-quota", &env);
         // text(n)：JSON 正好 n 字节的字符串
         let v = c.json(
@@ -116,7 +116,7 @@ fn stash_errors_are_attributed_on_every_exit() {
         "setTimeout(() => { @; }, 0); await new Promise(() => setTimeout(() => {}, 20000));",
         "(async () => { @; })(); await new Promise(() => setTimeout(() => {}, 20000));",
     ];
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Case::stash(h, "stash-attr", &[("AGY_PTC_TEST_STASH_KEY_CAP_BYTES", "100")]);
         c.ok(r#"store("ok", 1);"#);
         let dir = c.stash_dir();
@@ -148,7 +148,7 @@ fn stash_errors_are_attributed_on_every_exit() {
 /// 每一步底层文件错误都换成同一句固定文案，旧值和目录都不受影响；改名遇到短暂占用会重试。
 #[test]
 fn file_errors_are_redacted_and_keep_old_values() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Case::stash(h, "stash-io", &[]);
         let v = c.json(
             r#"store("k", "old");
@@ -195,7 +195,7 @@ fn file_errors_are_redacted_and_keep_old_values() {
 /// 会话目录建不起来（`stash` 被一个普通文件占着）：run_code 照常执行，只有 store/load 报错。
 #[test]
 fn unusable_stash_only_fails_store_and_load() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Case::stash(h, "stash-null", &[]);
         std::fs::write(c.temp.join("stash"), "x").unwrap();
         let v = c.json(
@@ -234,7 +234,7 @@ fn meta_reports_counts_only() {
         const runs = path.join(TEMP, "runs");
         for (const d of fs.readdirSync(runs)) fs.copyFileSync(path.join(runs, d, "meta.json"), path.join(DIR, "meta.json"));
     });"#;
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Case::stash(h, "stash-meta", &[]);
         let meta = |c: &mut Case, body: &str| -> Value {
             c.ok(&format!("{copy} {body}"));
@@ -259,7 +259,7 @@ fn meta_reports_counts_only() {
 /// 不调用 store/load 的 run_code 只留下会话目录和所有者锁；`run` 工具和 `doctor` 完全不建 `stash`。
 #[test]
 fn unused_stash_leaves_no_trace() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Case::stash(h, "stash-unused", &[]);
         let r = c.client.call_text(
             "run",
@@ -302,7 +302,7 @@ fn shares(c: &mut Client, writer: &str, reader: &str) -> bool {
 /// 同一个目录不管 cwd 怎么写都是同一份暂存；不同目录各自独立。
 #[test]
 fn one_directory_has_one_stash_however_cwd_is_spelled() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Case::stash(h, "stash-cwd", &[]);
         let real = c.dir.join("RealDir");
         std::fs::create_dir(&real).unwrap();
@@ -374,7 +374,7 @@ fn case_sensitive_siblings_do_not_share() {
 /// 两个 MCP 进程共用临时根和 cwd，暂存互不可见；一个退出只清自己的会话目录。
 #[test]
 fn sessions_are_isolated_and_removed_on_exit() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut a = Case::stash(h, "stash-sessions", &[]);
         let mut b = connect_in(h, &a.temp, &[]);
         let cwd = a.dir.to_str().unwrap().to_string();
@@ -393,7 +393,7 @@ fn sessions_are_isolated_and_removed_on_exit() {
 /// 宿主断开 stdin 时还有程序在不停地写：服务自然退出，Node 已结束，会话目录被删掉。
 #[test]
 fn exit_waits_for_inflight_writers_before_removing_the_session() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Case::stash(h, "stash-exit", &[]);
         c.start(
             r#"fs.writeFileSync(path.join(DIR, "node.pid"), String(process.pid));
@@ -412,7 +412,7 @@ fn exit_waits_for_inflight_writers_before_removing_the_session() {
 /// stdout 先断、stdin 一直开着：服务在有限时间内退出，并清理会话目录。
 #[test]
 fn broken_stdout_with_open_stdin_still_exits_and_cleans_up() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Case::stash(h, "stash-stdout", &[]);
         c.ok(r#"store("k", 1);"#);
         let t = Instant::now();
@@ -431,7 +431,7 @@ fn broken_stdout_with_open_stdin_still_exits_and_cleans_up() {
 #[test]
 fn startup_removes_only_abandoned_sessions() {
     const H: u64 = 3600;
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut live = Case::stash(h, "stash-startup", &[]);
         live.ok(r#"store("k", "live");"#);
         let (live_session, live_dir) = (live.sessions()[0].clone(), live.stash_dir());
@@ -495,7 +495,7 @@ fn startup_removes_only_abandoned_sessions() {
 /// `.owner.lock` 是符号链接：只看链接本身，目标被别的进程占用也不算有所有者；过期后只删链接，不碰目标。
 #[test]
 fn startup_does_not_follow_an_owner_lock_symlink() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let root = common::temp_root("stash-lock-link");
         let (temp, outside) = (root.join("temp"), root.join("outside.txt"));
         let session = temp.join("stash").join("1-crashed");
@@ -518,7 +518,7 @@ fn startup_does_not_follow_an_owner_lock_symlink() {
 /// `stash` 自身是 junction 时整个跳过。
 #[test]
 fn startup_does_not_follow_a_junction_root() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let root = common::temp_root("stash-junction");
         let (temp, outside) = (root.join("temp"), root.join("outside"));
         std::fs::create_dir_all(&temp).unwrap();
@@ -537,7 +537,7 @@ fn startup_does_not_follow_a_junction_root() {
 /// 总路径超过 270 字符：建目录、写、替换、读、删，以及退出清理和启动清理都正常。临时根的写法带 `/` 和 `..`。
 #[test]
 fn long_paths_work_end_to_end() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Case::stash(h, "stash-long", &[]);
         let mut temp = c.temp.join("deep");
         while temp.as_os_str().len() < 230 {

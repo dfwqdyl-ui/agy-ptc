@@ -20,7 +20,7 @@ fn files_in(dir: &Path) -> Vec<PathBuf> {
 
 #[test]
 fn over_budget_spills_full_raw_stream_to_a_new_file() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let temp = common::temp_root("spill");
         let mut c = connect_in(h, &temp, &[]);
         let code = r#"for (let i = 0; i < 3000; i++) console.log(`\x1b[32mline ${i}\x1b[0m`); return {done: true};"#;
@@ -49,7 +49,7 @@ fn over_budget_spills_full_raw_stream_to_a_new_file() {
 
 #[test]
 fn output_that_fits_after_cleaning_is_inline_without_spill_file() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let temp = common::temp_root("spill");
         let mut c = connect_in(h, &temp, &[]);
         // 原始约 30 KB（超过任何预算，已开始流式落盘），清洗后只剩几个字节
@@ -67,7 +67,7 @@ fn output_that_fits_after_cleaning_is_inline_without_spill_file() {
 
 #[test]
 fn gbk_output_that_grows_when_decoded_is_spilled_at_the_end() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let temp = common::temp_root("spill");
         let mut c = connect_in(h, &temp, &[]);
         // 900 字节 GBK（450 个“中”）不超过预算 1000，解码成 UTF-8 后 1350 字节
@@ -86,7 +86,7 @@ fn gbk_output_that_grows_when_decoded_is_spilled_at_the_end() {
 
 #[test]
 fn large_return_value_with_small_console_is_spilled_with_the_return_value() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let temp = common::temp_root("spill");
         let mut c = connect_in(h, &temp, &[]);
         let code = r#"console.log("start"); return "x".repeat(50000) + "END";"#;
@@ -103,7 +103,7 @@ fn large_return_value_with_small_console_is_spilled_with_the_return_value() {
 
 #[test]
 fn spill_stops_at_hard_cap_but_preview_keeps_the_true_end() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let temp = common::temp_root("spill");
         let mut c = connect_in(h, &temp, &[("AGY_PTC_TEST_SPILL_CAP_BYTES", "100000")]);
         let code = r#"for (let i = 0; i < 30000; i++) console.log(`line ${i}`); process.stdout.write("THE END");"#;
@@ -127,7 +127,7 @@ fn huge_return_value_is_truncated_in_node() {
         // 按码元预截短时末尾会切开代理对，不能留下替换字符
         (r#"return "😀".repeat(30000);"#, "😀".repeat(12500)),
     ];
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let temp = common::temp_root("spill");
         let mut c = connect_in(h, &temp, &[]);
         for (code, expected) in &cases {
@@ -155,7 +155,7 @@ fn endless_output_until_timeout_stays_within_hard_cap() {
             if (!process.stdout.write(chunk)) await new Promise((r) => process.stdout.once("drain", r));
         }
     "#;
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let temp = common::temp_root("spill");
         let mut c = connect_in(h, &temp, &[("AGY_PTC_TEST_SPILL_CAP_BYTES", "200000")]);
         let (text, is_error) = c.call_text(
@@ -188,7 +188,7 @@ fn startup_removes_stale_spill_files_and_temp_scripts() {
     // 默认阈值 24 小时；调小的测试阈值 1 小时
     for (extra, old, young) in [(vec![], 25 * H, 23 * H), (vec![("AGY_PTC_TEST_CLEANUP_AGE_SECS", "3600")], 2 * H, 600)]
     {
-        for h in Handshake::ALL {
+        for &h in Handshake::matrix() {
             let temp = common::temp_root("cleanup");
             let at = |p: &str, secs: u64| aged(&temp.join(p), Duration::from_secs(secs));
             let gone = [at("spill/old.txt", old), at("bash-scripts/123-1-deadbeef.sh", old)];
@@ -222,7 +222,7 @@ fn flooded_stderr_keeps_supervisor_memory_bounded() {
         for (let i = 0; i < 150; i++) process.stderr.write(chunk);
         process.kill(process.pid);
     "#;
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
         let (text, is_error) =
             c.call_text("run_code", json!({ "code": code, "cwd": common::repo_root().to_string_lossy() }));
@@ -245,7 +245,7 @@ fn supervisor_reads_at_most_the_cap_of_return_file() {
         common::js_str(env!("CARGO_PKG_VERSION"))
     );
     std::fs::write(&fake, js).unwrap();
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let temp = common::temp_root("spill");
         let fake = fake.to_string_lossy();
         let mut c = connect_in(h, &temp, &[("AGY_PTC_RUNTIME", &fake), ("AGY_PTC_TEST_RETURN_CAP_BYTES", "15000")]);
@@ -262,7 +262,7 @@ fn supervisor_reads_at_most_the_cap_of_return_file() {
 /// 路径长度取在"路径加落盘截断附注放不下、路径单独放得下"的区间里（约 405 字节）。
 #[test]
 fn spill_path_survives_a_tiny_budget_with_a_long_temp_root() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let base = common::temp_root("longroot");
         // 临时根凑到 362 字节：中文每字 3 字节、只占 1 个 UTF-16 单元，路径总长仍在 MAX_PATH 以内
         let fill = 362 - base.to_string_lossy().len() - 1;
@@ -296,7 +296,7 @@ fn aged_dir(dir: &Path, age: Duration) {
 #[test]
 fn startup_removes_stale_result_dirs() {
     const H: u64 = 3600;
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let temp = common::temp_root("cleanup-runs");
         let (old, young) = (temp.join(r"runs\999999-0"), temp.join(r"runs\999999-1"));
         aged_dir(&old, Duration::from_secs(25 * H));
@@ -311,7 +311,7 @@ fn startup_removes_stale_result_dirs() {
 /// D8：返回值被硬上限截断时一定注明（与预览是否裁剪无关），标记计入预算。
 #[test]
 fn truncated_return_value_is_always_noted() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
         let env = json!({ "AGY_PTC_TEST_RETURN_CAP_BYTES": "3" });
         let (text, is_error) = c.call_text(

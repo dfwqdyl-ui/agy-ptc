@@ -90,7 +90,7 @@ fn assert_limit(h: Handshake, spawn: Spawn, n: usize, limit: usize) {
 /// 默认同时运行 4 个程序，第 5 个排队，前面的结束后照常执行。
 #[test]
 fn default_limit_is_four_and_the_rest_queue() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         assert_limit(h, Spawn::default(), 5, 4);
     }
 }
@@ -98,7 +98,7 @@ fn default_limit_is_four_and_the_rest_queue() {
 /// 正式环境变量可以调整并发上限。
 #[test]
 fn limit_is_configurable_by_env() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         assert_limit(h, Spawn::default().env(MAX, "2"), 3, 2);
     }
 }
@@ -106,7 +106,7 @@ fn limit_is_configurable_by_env() {
 /// 正式变量超出硬上限时按硬上限（这里用测试专用变量把硬上限 16 调小到 2）。
 #[test]
 fn limit_is_capped() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         assert_limit(h, Spawn::default().env(MAX, "99").env(CAP, "2"), 3, 2);
     }
 }
@@ -114,7 +114,7 @@ fn limit_is_capped() {
 /// 排队期间到了截止时间：返回 `[queue timeout after Ns]`，程序没有运行，不额外收尾。
 #[test]
 fn queue_timeout_returns_its_own_marker() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let gate = Gate::new("queue-timeout");
         let mut c = Client::connect_with(h, Spawn::default().env(MAX, "1"));
         let holder = c.alloc_id();
@@ -151,7 +151,7 @@ fn queue_timeout_returns_its_own_marker() {
 /// 排队时间计入截止时间：排了 2 秒的调用，仍在收到调用后 4 秒超时。
 #[test]
 fn queued_time_counts_toward_the_deadline() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let gate = Gate::new("queue-deadline");
         let mut c = Client::connect_with(h, Spawn::default().env(MAX, "1"));
         let holder = c.alloc_id();
@@ -242,7 +242,7 @@ fn cancel_while_queued_dequeues_immediately() {
 /// 两个并发调用的全局变量、cwd、env 互不影响，下一次调用也看不到它们。
 #[test]
 fn concurrent_calls_are_isolated() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let gate = Gate::new("isolation");
         let mut c = Client::connect(h);
         let ids: Vec<(i64, String, PathBuf)> = ["a", "b"]
@@ -284,7 +284,7 @@ fn concurrent_calls_are_isolated() {
 /// 每个 Node 只继承自己的三根管道，所以守护进程不会占着别的调用的管道，所有调用都按时收到 EOF 返回。
 #[test]
 fn daemon_left_by_one_call_does_not_block_another() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let dir = common::test_temp_dir("handles");
         let sleeper = dir.join("sleeper.cjs");
         std::fs::write(
@@ -339,7 +339,7 @@ fn daemon_left_by_one_call_does_not_block_another() {
 /// 留守护进程的调用本身在 Node 退出后按孤儿管道规则排空（静默 150 ms 即断开读端），干净结束、不等整段超时。
 #[test]
 fn daemon_holding_inherited_pipe_does_not_block_another_call() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let dir = common::test_temp_dir("inherit");
         let _reaper = common::Reaper(dir.clone());
         let sleeper = dir.join("sleeper.cjs");
@@ -386,7 +386,7 @@ fn daemon_holding_inherited_pipe_does_not_block_another_call() {
 /// 多个高噪声子进程并发执行期间，服务端 stdout 上每一行都是合法 JSON-RPC（由 Client 的读线程逐行校验）。
 #[test]
 fn noisy_concurrent_children_keep_stdout_clean() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
         let noise = r#"for (let i = 0; i < 2000; i++) { process.stdout.write("noise " + i + " \x1b[31m{\"x\":\n"); process.stderr.write("err " + i + "\n"); }"#;
         let code = format!(

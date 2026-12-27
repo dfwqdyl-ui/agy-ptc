@@ -17,7 +17,7 @@ fn head_tail(s: &str) -> (&str, &str) {
 #[test]
 fn over_budget_keeps_head_and_tail_within_budget() {
     let cwd = common::repo_root();
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
         let code = r#"for (let i = 0; i < 2000; i++) console.log(`line ${String(i).padStart(5, "0")}`); console.log("FATAL: boom");"#;
         let (text, is_error) =
@@ -37,7 +37,7 @@ fn over_budget_keeps_head_and_tail_within_budget() {
 #[test]
 fn max_output_bytes_is_clamped_and_noted() {
     let cwd = common::repo_root();
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
         let (text, is_error) = c.call_text(
             "run_code",
@@ -64,7 +64,7 @@ fn max_output_bytes_is_clamped_and_noted() {
 
 #[test]
 fn ansi_and_progress_console_is_cleaned_but_return_value_is_not() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
         // 原始约 20 KB，超过默认预算，清洗后放得下：原样内联返回，不加截断标记
         let code = r#"
@@ -81,7 +81,7 @@ fn ansi_and_progress_console_is_cleaned_but_return_value_is_not() {
 
 #[test]
 fn utf8_chinese_over_budget_tail_is_not_garbled() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
         let code =
             r#"for (let i = 0; i < 20000; i++) console.log("中文输出第" + i + "行"); process.stdout.write("结尾");"#;
@@ -96,7 +96,7 @@ fn utf8_chinese_over_budget_tail_is_not_garbled() {
 
 #[test]
 fn gbk_bytes_written_to_stdout_are_decoded() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
         // GBK“中文”= D6 D0 CE C4
         let code = r#"process.stdout.write(Buffer.from([0xD6, 0xD0, 0xCE, 0xC4, 0x0A]));"#;
@@ -129,7 +129,7 @@ fn endless_carriage_returns_keep_supervisor_memory_bounded() {
         }
         process.stdout.write("done");
     "#;
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
         let (text, is_error) = c.call_text(
             "run_code",
@@ -146,7 +146,7 @@ fn endless_carriage_returns_keep_supervisor_memory_bounded() {
 /// A3/D6：参数错误也按预算截断（落在字符边界上）：预算参数有效时用它，无效或缺省时用默认 8800。
 #[test]
 fn parameter_errors_obey_the_budget() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
         let key = format!("{}=", "键".repeat(6000));
         let cwd = common::repo_root().to_string_lossy().into_owned();
@@ -169,7 +169,7 @@ fn parameter_errors_obey_the_budget() {
 /// A7：console 以"换行 + ANSI 复位"结尾时，返回值前不多出空行（按清洗后的文本判断要不要补换行）。
 #[test]
 fn return_value_after_trailing_ansi_reset_gets_no_extra_blank_line() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
         let cases = [("abc\\n\\x1b[0m", "abc\nR"), ("abc\\x1b[0m", "abc\nR"), ("\\x1b[0m", "R")];
         for (out, want) in cases {
@@ -182,7 +182,7 @@ fn return_value_after_trailing_ansi_reset_gets_no_extra_blank_line() {
 /// D2：run 工具下命令正常结束、输出末尾是不完整的 UTF-8 序列（实为 GB18030）时，按 GB18030 解码而不是丢掉。
 #[test]
 fn incomplete_utf8_at_normal_eof_falls_back_to_gb18030() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
         let script = "process.stdout.write(Buffer.from([0xe4, 0xbd]))";
         let argv = json!([common::node_exe().to_string_lossy(), "-e", script]);

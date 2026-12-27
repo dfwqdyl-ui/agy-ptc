@@ -56,7 +56,7 @@ fn console_output_in_call_order_then_return_value() {
 
 #[test]
 fn no_output_and_no_return_value() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Client::connect(h);
         assert_eq!(c.run_code("const a = 1;"), ("(no output)".to_string(), false), "{h:?}");
         assert_eq!(c.run_code("return undefined"), ("(no output)".to_string(), false), "{h:?}");
@@ -67,7 +67,7 @@ fn no_output_and_no_return_value() {
 /// 1) 测试专用命名 Job 下直接检查归属；2) 行为断言：强杀 agy-ptc 后，三者都被操作系统经 Job 清理。
 #[test]
 fn node_and_descendants_belong_to_the_execution_job() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let dir = common::test_temp_dir("job");
         let pids_file = dir.join("pids.json");
         let prefix = format!("agy-ptc-test-{}-{:?}", std::process::id(), h);
@@ -124,7 +124,8 @@ fn closing_stdin_mid_run_exits_and_cleans_up() {
         c.send_call(id, "run_code", serde_json::json!({ "code": code, "cwd": common::repo_root().to_string_lossy() }));
         assert!(wait_until(Duration::from_secs(20), || pid_file.exists()), "{h:?}");
         let node = Tracked::open(std::fs::read_to_string(&pid_file).unwrap().parse().unwrap()).unwrap();
-        let _ = c.shutdown(Duration::from_secs(10)); // 服务端在 10 秒内关闭 stdout
+        let (_, natural) = c.shutdown_graceful(Duration::from_secs(10));
+        assert!(natural, "{h:?}: mcp server should exit naturally after stdin EOF");
         assert!(
             wait_until(Duration::from_secs(5), || !node.alive()),
             "{h:?}: node survived after the host closed stdin"

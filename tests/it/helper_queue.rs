@@ -111,7 +111,7 @@ fn helpers_share_one_fifo_queue() {
     if common::pwsh7().is_none() || common::git_bash().is_none() {
         return;
     }
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Case::queue(h, "hq-fifo", Some("2"));
         let id = c.start(
             r#"process.env.AGY_PTC_HELPER_CONCURRENCY = "32";
@@ -149,7 +149,7 @@ fn helpers_share_one_fifo_queue() {
 /// 默认上限 8：第 9 条起排队。
 #[test]
 fn default_limit_is_eight() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Case::queue(h, "hq-default", None);
         let id = c.start(
             r#"return (await Promise.all(Array.from({ length: 12 }, (_, i) => gate(String(i))))).every((r) => r.code === 0);"#,
@@ -203,7 +203,7 @@ fn queued_commands_keep_their_submitted_args_env_and_cwd() {
     if common::pwsh7().is_none() || common::git_bash().is_none() {
         return;
     }
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Case::queue(h, "hq-frozen", Some("1"));
         for d in ["sub", "other", "other/sub"] {
             std::fs::create_dir_all(c.dir.join(d)).unwrap();
@@ -275,7 +275,7 @@ fn launch_failure_after_queueing_is_attributed_with_the_frozen_cwd() {
 /// 槽位占满时，参数错、定位失败和解析失败仍立即拒绝、不排队；纯参数错不计启动数，解析失败计启动数与 spawnError。
 #[test]
 fn invalid_calls_reject_immediately_while_all_slots_are_busy() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Case::queue(h, "hq-reject", Some("1"));
         std::fs::write(c.dir.join("x.cmd"), "@exit 0\r\n").unwrap();
         let v = c.json(
@@ -318,7 +318,7 @@ fn invalid_calls_reject_immediately_while_all_slots_are_busy() {
 /// timeoutMs 从命令真正启动起算：排队时间超过它也不算超时。
 #[test]
 fn time_spent_in_the_queue_does_not_count_towards_timeout_ms() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Case::queue(h, "hq-timeout", Some("1"));
         let v = c.json(
             r#"const t = Date.now();
@@ -333,7 +333,7 @@ fn time_spent_in_the_queue_does_not_count_towards_timeout_ms() {
 /// 启动失败、单条超时、孤儿管道都会归还槽位；孤儿管道断开之后才轮到下一条。
 #[test]
 fn failed_timed_out_and_orphaned_commands_give_their_slot_back() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Case::queue(h, "hq-release", Some("1"));
         let _reaper = common::Reaper(c.dir.clone());
         std::fs::write(c.dir.join("broken.exe"), "not an executable").unwrap();
@@ -367,7 +367,7 @@ fn bash_script_exists_only_while_holding_a_slot() {
     if common::git_bash().is_none() {
         return;
     }
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Case::queue(h, "hq-bash", Some("1"));
         let v = c.json(
             r#"const scripts = path.join(TEMP, "bash-scripts");
@@ -389,7 +389,7 @@ fn half_written_bash_script_is_removed_before_the_slot_is_released() {
     if common::git_bash().is_none() {
         return;
     }
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Case::queue(h, "hq-bash-io", Some("1"));
         let args = c.args(
             r#"const write = fs.writeFileSync;
@@ -434,7 +434,7 @@ fn bash_queries_the_registry_only_once() {
 /// 结果提交后、等 stdout 刷出期间：占着槽位的命令结束，候队的命令也不再启动、不写脚本，且不产生未处理拒绝。
 #[test]
 fn queued_commands_never_start_after_the_result_is_committed() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Case::queue(h, "hq-commit", Some("1"));
         let id = c.start(
             r#"process.on("unhandledRejection", () => fs.writeFileSync(path.join(DIR, "unhandled"), ""));
@@ -459,7 +459,7 @@ fn queued_commands_never_start_after_the_result_is_committed() {
 /// 结果提交后才调用的 run()/pwsh()/bash()：不校验、不定位（不派生 reg.exe），返回的 Promise 永不结束，也不拒绝。
 #[test]
 fn calls_made_after_the_result_is_committed_never_settle() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Case::queue(h, "hq-late", None);
         let id = c.start(
             r#"const cp = require("node:child_process");
@@ -550,7 +550,7 @@ fn sixty_four_large_outputs_all_complete_intact() {
 /// 共享采集额度只被在途命令占用：并发受限后总输出超过额度也不截断；截断的命令结束时归还额度。
 #[test]
 fn queued_commands_do_not_consume_the_shared_capture_budget() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Case::queue(h, "hq-capture", Some("2"));
         let mut args = c.args(
             r#"const out = (n) => js(`process.stdout.write("x".repeat(${n}))`).then((r) => [r.stdout.length, r.truncated]);
@@ -569,7 +569,7 @@ fn queued_commands_do_not_consume_the_shared_capture_budget() {
 /// README S2 规模的批处理（5 条真实命令）在默认上限下不排队。
 #[test]
 fn five_commands_do_not_queue_by_default() {
-    for h in Handshake::ALL {
+    for &h in Handshake::matrix() {
         let mut c = Case::queue(h, "hq-five", None);
         let v = c.json(
             r#"const git = (...a) => run("git", a);
