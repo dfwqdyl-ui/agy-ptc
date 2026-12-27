@@ -249,15 +249,42 @@ fn stats_cli_by_version_groups_metrics_in_json_and_text() {
     let without_json: Value = serde_json::from_str(&without.stdout).expect("valid json");
     assert_eq!(without_json["by_version"], json!([]));
 
-    // 2. 传 --by-version --json 时，按调用量降序填充全部对比指标
+    // 2. 传 --by-version --json 时，按查询窗口内最后活跃时间倒序填充全部对比指标与规范起止时间
     let with_json_out = StatsCmd::new().stats_dir(&stats_dir).args(["--all", "--by-version", "--json"]).run();
     assert_eq!(with_json_out.code, 0, "stderr={}", with_json_out.stderr);
     let v: Value = serde_json::from_str(&with_json_out.stdout).expect("valid json");
     let rows = v["by_version"].as_array().expect("by_version array");
     assert_eq!(rows.len(), 3, "got {v}");
 
-    let a = &rows[0];
+    let c = &rows[0];
+    assert_eq!(c["build"], "0.1.0");
+    assert_eq!(c["first_ts"], "2026-12-10T03:00:00Z");
+    assert_eq!(c["last_ts"], "2026-12-10T03:00:00Z");
+    assert_eq!(c["total_calls"], 1);
+    assert_eq!(c["blame_breakdown"]["caller_code_error"], 1);
+    assert_eq!(c["helper_calls_total"], 0);
+    assert_eq!(c["run_code_helper_samples"], 1);
+    assert_eq!(c["avg_helpers_per_run_code"], 0.0);
+    assert_eq!(c["total_ms_p50"], 77);
+    assert_eq!(c["total_ms_p95"], 77);
+
+    let b = &rows[1];
+    assert_eq!(b["build"], "0.1.0+bbbb222-dirty");
+    assert_eq!(b["first_ts"], "2026-12-10T02:00:00Z");
+    assert_eq!(b["last_ts"], "2026-12-10T02:01:00Z");
+    assert_eq!(b["total_calls"], 2);
+    assert_eq!(b["ok_rate"], 0.0);
+    assert_eq!(b["blame_breakdown"]["env_setup"], 1);
+    assert_eq!(b["blame_breakdown"]["workload_limit"], 1);
+    assert_eq!(b["run_code_helper_samples"], 0);
+    assert!(b["avg_helpers_per_run_code"].is_null(), "expected null avg when no helper samples: {b}");
+    assert_eq!(b["total_ms_p50"], 20);
+    assert_eq!(b["total_ms_p95"], 40);
+
+    let a = &rows[2];
     assert_eq!(a["build"], "0.1.0+aaaa111");
+    assert_eq!(a["first_ts"], "2026-12-10T01:00:00Z");
+    assert_eq!(a["last_ts"], "2026-12-10T01:04:00Z");
     assert_eq!(a["total_calls"], 5);
     assert_eq!(a["run_code_calls"], 3);
     assert_eq!(a["run_calls"], 1);
@@ -277,34 +304,14 @@ fn stats_cli_by_version_groups_metrics_in_json_and_text() {
     assert_eq!(a["total_ms_p50"], 100);
     assert_eq!(a["total_ms_p95"], 500);
 
-    let b = &rows[1];
-    assert_eq!(b["build"], "0.1.0+bbbb222-dirty");
-    assert_eq!(b["total_calls"], 2);
-    assert_eq!(b["ok_rate"], 0.0);
-    assert_eq!(b["blame_breakdown"]["env_setup"], 1);
-    assert_eq!(b["blame_breakdown"]["workload_limit"], 1);
-    assert_eq!(b["run_code_helper_samples"], 0);
-    assert!(b["avg_helpers_per_run_code"].is_null(), "expected null avg when no helper samples: {b}");
-    assert_eq!(b["total_ms_p50"], 20);
-    assert_eq!(b["total_ms_p95"], 40);
-
-    let c = &rows[2];
-    assert_eq!(c["build"], "0.1.0");
-    assert_eq!(c["total_calls"], 1);
-    assert_eq!(c["blame_breakdown"]["caller_code_error"], 1);
-    assert_eq!(c["helper_calls_total"], 0);
-    assert_eq!(c["run_code_helper_samples"], 1);
-    assert_eq!(c["avg_helpers_per_run_code"], 0.0);
-    assert_eq!(c["total_ms_p50"], 77);
-    assert_eq!(c["total_ms_p95"], 77);
-
-    // 3. 文本模式 --by-version 展示全部核心对比列
+    // 3. 文本模式 --by-version 展示全部核心对比列与首行日期区间
     let text_out = StatsCmd::new().stats_dir(&stats_dir).args(["--all", "--by-version"]).run();
     assert_eq!(text_out.code, 0, "stderr={}", text_out.stderr);
     for needle in [
         "按构建版本对比",
-        "0.1.0+aaaa111",
-        "0.1.0+bbbb222-dirty",
+        "- 0.1.0 | 2026-12-10 | 调用=1",
+        "- 0.1.0+bbbb222-dirty | 2026-12-10 | 调用=2",
+        "- 0.1.0+aaaa111 | 2026-12-10 | 调用=5",
         "60.0%",
         "2.50",
         "P50=100ms",
@@ -440,11 +447,13 @@ fn stats_cli_by_version_json_12_comparison_keys_and_edge_cases() {
 
     let rows = v["by_version"].as_array().expect("by_version array");
     let order: Vec<&str> = rows.iter().map(|r| r["build"].as_str().unwrap()).collect();
-    assert_eq!(order, vec!["0.1.0+old", "0.1.0+new", "0.1.0+cancelled-a", "0.1.0+run-only-b"]);
+    assert_eq!(order, vec!["0.1.0+cancelled-a", "0.1.0+run-only-b", "0.1.0+new", "0.1.0+old"]);
 
-    // 校验 by_version[] 每个对象精确包含既有 12 键 + 新增 12 键（共 24 键）
+    // 校验 by_version[] 每个对象精确包含既有 24 键 + 新增 first_ts/last_ts（共 26 键）
     let mut expected_row_keys = vec![
         "build",
+        "first_ts",
+        "last_ts",
         "total_calls",
         "run_code_calls",
         "run_calls",
@@ -475,38 +484,10 @@ fn stats_cli_by_version_json_12_comparison_keys_and_edge_cases() {
         assert_eq!(keys, expected_row_keys, "by_version row keys drifted: {row}");
     }
 
-    // 1. 校验 0.1.0+old（高透传、大输出未缩减、高 spill、含慢任务与超时）全部 12 个新增键手工真值
-    let old = &rows[0];
-    assert_eq!(old["ok_helper_samples"], 3);
-    assert_eq!(old["p50_helpers_per_run_code"], 1);
-    assert_eq!(old["active_p50_helpers_per_run_code"], 1);
-    assert_eq!(old["single_run_passthrough"], 2);
-    assert_eq!(old["single_run_passthrough_ratio"], 0.6667);
-    assert_eq!(old["per_call_raw_ratio_p50"], 1.0);
-    assert_eq!(old["large_helper_50kb_compress_ratio"], 0.0);
-    assert_eq!(old["large_raw_50kb"], 3);
-    assert_eq!(old["spill_rate"], 0.6);
-    assert_eq!(old["returned_bytes_p50"], 8800);
-    assert_eq!(old["slow_60s_rate"], 0.4);
-    assert_eq!(old["timeout_rate"], 0.2);
-
-    // 2. 校验 0.1.0+new（零透传、批处理与缩减收益显著提升）全部 12 个新增键手工真值
-    let new_v = &rows[1];
-    assert_eq!(new_v["ok_helper_samples"], 3);
-    assert_eq!(new_v["p50_helpers_per_run_code"], 3);
-    assert_eq!(new_v["active_p50_helpers_per_run_code"], 3);
-    assert_eq!(new_v["single_run_passthrough"], 0);
-    assert_eq!(new_v["single_run_passthrough_ratio"], 0.0);
-    assert_eq!(new_v["per_call_raw_ratio_p50"], 0.1667);
-    assert_eq!(new_v["large_helper_50kb_compress_ratio"], 1.0);
-    assert_eq!(new_v["large_raw_50kb"], 0);
-    assert_eq!(new_v["spill_rate"], 0.0);
-    assert_eq!(new_v["returned_bytes_p50"], 500);
-    assert_eq!(new_v["slow_60s_rate"], 0.0);
-    assert_eq!(new_v["timeout_rate"], 0.0);
-
-    // 3. 校验全 cancelled 版本（零样本分母输出稳定 0 / null）
-    let cancelled = &rows[2];
+    // 1. 校验 0.1.0+cancelled-a（最近活跃 + 全 cancelled，零样本分母输出稳定 0 / null）
+    let cancelled = &rows[0];
+    assert_eq!(cancelled["first_ts"], "2026-12-13T12:10:01Z");
+    assert_eq!(cancelled["last_ts"], "2026-12-13T12:10:02Z");
     assert_eq!(cancelled["ok_helper_samples"], 0);
     assert!(cancelled["p50_helpers_per_run_code"].is_null());
     assert!(cancelled["active_p50_helpers_per_run_code"].is_null());
@@ -520,8 +501,10 @@ fn stats_cli_by_version_json_12_comparison_keys_and_edge_cases() {
     assert_eq!(cancelled["slow_60s_rate"], 0.0);
     assert_eq!(cancelled["timeout_rate"], 0.0);
 
-    // 4. 校验仅 run 版本（无 run_code helper 样本但含全插件大输出、spill 与 60s 边界）
-    let run_only = &rows[3];
+    // 2. 校验 0.1.0+run-only-b（仅 run 版本：无 run_code helper 样本但含全插件大输出、spill 与 60s 边界）
+    let run_only = &rows[1];
+    assert_eq!(run_only["first_ts"], "2026-12-13T12:00:01Z");
+    assert_eq!(run_only["last_ts"], "2026-12-13T12:00:02Z");
     assert_eq!(run_only["ok_helper_samples"], 0);
     assert!(run_only["p50_helpers_per_run_code"].is_null());
     assert!(run_only["active_p50_helpers_per_run_code"].is_null());
@@ -534,6 +517,40 @@ fn stats_cli_by_version_json_12_comparison_keys_and_edge_cases() {
     assert_eq!(run_only["returned_bytes_p50"], 200);
     assert_eq!(run_only["slow_60s_rate"], 0.5);
     assert_eq!(run_only["timeout_rate"], 0.0);
+
+    // 3. 校验 0.1.0+new（零透传、批处理与缩减收益显著提升）全部 12 个新增键手工真值
+    let new_v = &rows[2];
+    assert_eq!(new_v["first_ts"], "2026-12-13T11:00:01Z");
+    assert_eq!(new_v["last_ts"], "2026-12-13T11:00:04Z");
+    assert_eq!(new_v["ok_helper_samples"], 3);
+    assert_eq!(new_v["p50_helpers_per_run_code"], 3);
+    assert_eq!(new_v["active_p50_helpers_per_run_code"], 3);
+    assert_eq!(new_v["single_run_passthrough"], 0);
+    assert_eq!(new_v["single_run_passthrough_ratio"], 0.0);
+    assert_eq!(new_v["per_call_raw_ratio_p50"], 0.1667);
+    assert_eq!(new_v["large_helper_50kb_compress_ratio"], 1.0);
+    assert_eq!(new_v["large_raw_50kb"], 0);
+    assert_eq!(new_v["spill_rate"], 0.0);
+    assert_eq!(new_v["returned_bytes_p50"], 500);
+    assert_eq!(new_v["slow_60s_rate"], 0.0);
+    assert_eq!(new_v["timeout_rate"], 0.0);
+
+    // 4. 校验 0.1.0+old（高透传、大输出未缩减、高 spill、含慢任务与超时）全部 12 个新增键手工真值
+    let old = &rows[3];
+    assert_eq!(old["first_ts"], "2026-12-13T10:00:01Z");
+    assert_eq!(old["last_ts"], "2026-12-13T10:00:05Z");
+    assert_eq!(old["ok_helper_samples"], 3);
+    assert_eq!(old["p50_helpers_per_run_code"], 1);
+    assert_eq!(old["active_p50_helpers_per_run_code"], 1);
+    assert_eq!(old["single_run_passthrough"], 2);
+    assert_eq!(old["single_run_passthrough_ratio"], 0.6667);
+    assert_eq!(old["per_call_raw_ratio_p50"], 1.0);
+    assert_eq!(old["large_helper_50kb_compress_ratio"], 0.0);
+    assert_eq!(old["large_raw_50kb"], 3);
+    assert_eq!(old["spill_rate"], 0.6);
+    assert_eq!(old["returned_bytes_p50"], 8800);
+    assert_eq!(old["slow_60s_rate"], 0.4);
+    assert_eq!(old["timeout_rate"], 0.2);
 
     // 5. 每个版本独立目录聚合得到的 summary.* 必须与 by_version[] 全部 12 键逐一精确相等
     for (build, recs) in &fixtures {
@@ -602,28 +619,6 @@ fn stats_cli_by_version_text_appends_compact_six_metric_summary() {
 
     let expected_blocks: [(&str, [&str; 6]); 4] = [
         (
-            "0.1.0+old",
-            [
-                "单命令疑似透传率=66.7%",
-                "有效 helper P50=1",
-                "逐次过滤 P50=100.00%",
-                ">=50,000 B=3",
-                "spill 率=60.0%",
-                "返回 P50=8800 B",
-            ],
-        ),
-        (
-            "0.1.0+new",
-            [
-                "单命令疑似透传率=0.0%",
-                "有效 helper P50=3",
-                "逐次过滤 P50=16.67%",
-                ">=50,000 B=0",
-                "spill 率=0.0%",
-                "返回 P50=500 B",
-            ],
-        ),
-        (
             "0.1.0+cancelled-a",
             [
                 "单命令疑似透传率=-",
@@ -645,12 +640,34 @@ fn stats_cli_by_version_text_appends_compact_six_metric_summary() {
                 "返回 P50=200 B",
             ],
         ),
+        (
+            "0.1.0+new",
+            [
+                "单命令疑似透传率=0.0%",
+                "有效 helper P50=3",
+                "逐次过滤 P50=16.67%",
+                ">=50,000 B=0",
+                "spill 率=0.0%",
+                "返回 P50=500 B",
+            ],
+        ),
+        (
+            "0.1.0+old",
+            [
+                "单命令疑似透传率=66.7%",
+                "有效 helper P50=1",
+                "逐次过滤 P50=100.00%",
+                ">=50,000 B=3",
+                "spill 率=60.0%",
+                "返回 P50=8800 B",
+            ],
+        ),
     ];
 
     for (idx, (build, needles)) in expected_blocks.iter().enumerate() {
         let base = idx * 3;
         assert!(
-            section_lines[base].starts_with(&format!("- {build} |")),
+            section_lines[base].starts_with(&format!("- {build} | 2026-12-13 | 调用=")),
             "line 1 mismatch for {build}: {}",
             section_lines[base]
         );
@@ -671,4 +688,83 @@ fn stats_cli_by_version_text_appends_compact_six_metric_summary() {
             );
         }
     }
+}
+
+/// `--by-version` 窗口最后活跃排序与时间戳边界覆盖：
+/// 1) 并发乱序落盘（后行 ts 早于前行）不倒挂；
+/// 2) 负/带号年份记录被跳过计入 skipped_bad_lines；
+/// 3) 非规范历史时间戳 `2026-+2-01T00:00:00Z` 归一化为 `2026-02-01T00:00:00Z` 且日期切分正确；
+/// 4) 跨 UTC 日期 `YYYY-MM-DD..YYYY-MM-DD` 渲染；
+/// 5) 同秒不同版本按 `last_seq DESC` 决胜（且乱序旧行不得抬高最大时间戳对应的 last_seq）。
+#[test]
+fn stats_cli_by_version_last_active_order_date_range_and_time_edge_cases() {
+    let root = temp_root("stats-by-version-edge-cases");
+    let stats_dir = root.join("stats");
+    fs::create_dir_all(&stats_dir).unwrap();
+
+    let lines = [
+        // 1. 跨 UTC 日期 + 并发乱序：先写 12-11T00:00:01Z，再写更早的 12-10T23:59:59Z
+        json!({"v":1,"ts":"2026-12-11T00:00:01Z","build":"0.2.0+out-of-order","tool":"run","outcome":"completed","blame":"ok","total_ms":10}),
+        json!({"v":1,"ts":"2026-12-10T23:59:59Z","build":"0.2.0+out-of-order","tool":"run","outcome":"completed","blame":"ok","total_ms":12}),
+        // 2. 负/带号年份记录：必须按坏行跳过并计入 skipped_bad_lines
+        json!({"v":1,"ts":"-002-01-01T00:00:00Z","build":"0.2.0+neg-year","tool":"run","outcome":"completed","blame":"ok","total_ms":10}),
+        json!({"v":1,"ts":"+002-01-01T00:00:00Z","build":"0.2.0+plus-year","tool":"run","outcome":"completed","blame":"ok","total_ms":10}),
+        // 3. 非规范历史时间戳：2026-+2-01T00:00:00Z 须归一化为 2026-02-01T00:00:00Z
+        json!({"v":1,"ts":"2026-+2-01T00:00:00Z","build":"0.2.0+legacy-month","tool":"run","outcome":"completed","blame":"ok","total_ms":15}),
+        // 4. 同秒决胜：tie-early 在 seq 较早位置命中 12:00:00Z（共 3 条，且末尾夹带一条更早时间的乱序行），
+        //    tie-late 仅 1 条但在较后 seq 命中 12:00:00Z -> tie-late 必须排第一
+        json!({"v":1,"ts":"2026-12-12T12:00:00Z","build":"0.2.0+tie-early","tool":"run","outcome":"completed","blame":"ok","total_ms":20}),
+        json!({"v":1,"ts":"2026-12-12T12:00:00Z","build":"0.2.0+tie-early","tool":"run","outcome":"completed","blame":"ok","total_ms":21}),
+        json!({"v":1,"ts":"2026-12-12T12:00:00Z","build":"0.2.0+tie-late","tool":"run","outcome":"completed","blame":"ok","total_ms":22}),
+        json!({"v":1,"ts":"2026-12-12T11:00:00Z","build":"0.2.0+tie-early","tool":"run","outcome":"completed","blame":"ok","total_ms":23}),
+    ];
+    let body = lines.iter().map(|v| serde_json::to_string(v).unwrap()).collect::<Vec<_>>().join("\n") + "\n";
+    fs::write(stats_dir.join("calls-2026-12.jsonl"), body).unwrap();
+
+    let json_out = StatsCmd::new().stats_dir(&stats_dir).args(["--all", "--by-version", "--json"]).run();
+    assert_eq!(json_out.code, 0, "stderr={}", json_out.stderr);
+    let v: Value = serde_json::from_str(&json_out.stdout).expect("valid json");
+    assert_frozen_top_level(&v);
+    assert_eq!(v["meta"]["records_matched"], 7);
+    assert_eq!(v["meta"]["skipped_bad_lines"], 2);
+
+    let rows = v["by_version"].as_array().expect("by_version array");
+    let order: Vec<&str> = rows.iter().map(|r| r["build"].as_str().unwrap()).collect();
+    assert_eq!(order, vec!["0.2.0+tie-late", "0.2.0+tie-early", "0.2.0+out-of-order", "0.2.0+legacy-month"]);
+
+    assert_eq!(rows[0]["first_ts"], "2026-12-12T12:00:00Z");
+    assert_eq!(rows[0]["last_ts"], "2026-12-12T12:00:00Z");
+    assert_eq!(rows[0]["total_calls"], 1);
+
+    assert_eq!(rows[1]["first_ts"], "2026-12-12T11:00:00Z");
+    assert_eq!(rows[1]["last_ts"], "2026-12-12T12:00:00Z");
+    assert_eq!(rows[1]["total_calls"], 3);
+
+    // 乱序落盘不倒挂：first_ts <= last_ts
+    assert_eq!(rows[2]["first_ts"], "2026-12-10T23:59:59Z");
+    assert_eq!(rows[2]["last_ts"], "2026-12-11T00:00:01Z");
+    assert!(rows[2]["first_ts"].as_str().unwrap() <= rows[2]["last_ts"].as_str().unwrap());
+
+    // 非规范历史时间戳归一化
+    assert_eq!(rows[3]["first_ts"], "2026-02-01T00:00:00Z");
+    assert_eq!(rows[3]["last_ts"], "2026-02-01T00:00:00Z");
+
+    // 文本视图每版本严格 3 行，核对单日与跨 UTC 日期渲染
+    let txt_out = StatsCmd::new().stats_dir(&stats_dir).args(["--all", "--by-version"]).run();
+    assert_eq!(txt_out.code, 0, "stderr={}", txt_out.stderr);
+    let marker = "按构建版本对比（--by-version）：\n";
+    let start = txt_out.stdout.find(marker).expect("missing --by-version section") + marker.len();
+    let rest = &txt_out.stdout[start..];
+    let end = rest.find("\n【4.").expect("missing section 4");
+    let section_lines: Vec<&str> = rest[..end].lines().collect();
+    assert_eq!(section_lines.len(), 12, "expected 3 lines per version, got:\n{}", &rest[..end]);
+    assert!(section_lines[0].starts_with("- 0.2.0+tie-late | 2026-12-12 | 调用=1"), "{}", section_lines[0]);
+    assert!(section_lines[3].starts_with("- 0.2.0+tie-early | 2026-12-12 | 调用=3"), "{}", section_lines[3]);
+    assert!(
+        section_lines[6].starts_with("- 0.2.0+out-of-order | 2026-12-10..2026-12-11 | 调用=2"),
+        "{}",
+        section_lines[6]
+    );
+    assert!(section_lines[9].starts_with("- 0.2.0+legacy-month | 2026-02-01 | 调用=1"), "{}", section_lines[9]);
+    assert!(txt_out.stdout.contains("已跳过损坏行 2 条"), "{}", txt_out.stdout);
 }

@@ -106,6 +106,9 @@ pub fn parse_rfc3339_utc(s: &str) -> Option<i64> {
     {
         return None;
     }
+    if !b[0..4].iter().all(u8::is_ascii_digit) {
+        return None;
+    }
     let year: i32 = s[0..4].parse().ok()?;
     let month: u8 = s[5..7].parse().ok()?;
     let day: u8 = s[8..10].parse().ok()?;

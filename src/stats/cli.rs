@@ -7,6 +7,7 @@ use std::path::PathBuf;
 
 use serde_json::{Map, Value, json};
 
+use super::build_meta::is_valid_build_id;
 use super::metrics::{CoreMetrics, CoreMetricsAccumulator};
 use super::path::{DirReadState, open_file_safe_read, validate_stats_dir_for_read};
 use super::record::{Blame, CallRecord, Confidence, ErrorSubcode, MAX_READ_LINE_BYTES, Tool, normalize_exe};
@@ -19,13 +20,14 @@ const MAX_DAYS: u32 = 3_650;
 const DEFAULT_LIMIT: usize = 50;
 const MIN_LIMIT: usize = 1;
 const MAX_LIMIT: usize = 10_000;
-const USAGE: &str = "usage: agy-ptc stats [--days <1..=3650> | --all] [--defects] [--limit <1..=10000>] [--by-version] [--show-context] [--json]";
+const USAGE: &str = "usage: agy-ptc stats [--days <1..=3650> | --all] [--build <prefix>] [--defects] [--limit <1..=10000>] [--by-version] [--show-context] [--json]";
 
 /// 解析后的 `agy-ptc stats` 查询参数。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueryOpts {
     pub days: Option<u32>,
     pub all: bool,
+    pub build: Option<String>,
     pub defects: bool,
     pub limit: usize,
     pub by_version: bool,
@@ -42,6 +44,7 @@ impl QueryOpts {
         let mut iter = args.into_iter();
         let mut days: Option<u32> = None;
         let mut all = false;
+        let mut build: Option<String> = None;
         let mut defects = false;
         let mut limit: Option<usize> = None;
         let mut by_version = false;
@@ -63,6 +66,18 @@ impl QueryOpts {
                     days = Some(n);
                 }
                 "--all" => all = true,
+                "--build" => {
+                    if build.is_some() {
+                        return Err("参数 --build 不能重复传入".into());
+                    }
+                    let val = iter.next().ok_or_else(|| "参数 --build 缺少前缀".to_string())?;
+                    if val.starts_with('-') || !is_valid_build_id(&val) {
+                        return Err(format!(
+                            "--build 前缀不合法（须为 1..=64 字节且不以 '-' 开头的 ASCII 构建标识字符）：{val}"
+                        ));
+                    }
+                    build = Some(val);
+                }
                 "--defects" => defects = true,
                 "--limit" => {
                     if limit.is_some() {
@@ -90,6 +105,7 @@ impl QueryOpts {
         Ok(QueryOpts {
             days: if all { None } else { Some(days.unwrap_or(DEFAULT_DAYS)) },
             all,
+            build,
             defects,
             limit: limit.unwrap_or(DEFAULT_LIMIT),
             by_version,
@@ -114,11 +130,12 @@ pub struct LoadedStats {
     pub skipped_bad_lines: usize,
 }
 
-/// 从统计目录容错加载并按窗口过滤记录。
+/// 从统计目录容错加载并按时间窗口与可选构建前缀过滤记录。
 pub fn load_stats(
     dir: Option<&ResolvedStatsDir>,
     since_epoch: Option<i64>,
     until_epoch: i64,
+    build_prefix: Option<&str>,
 ) -> Result<LoadedStats, String> {
     let Some(dir) = dir else {
         return Ok(LoadedStats::default());
@@ -145,7 +162,7 @@ pub fn load_stats(
     for (_, path) in month_files {
         let file = open_file_safe_read(&path).map_err(|e| format!("无法读取日志文件 {}：{e}", path.display()))?;
         out.files_read += 1;
-        read_month_file(file, since_epoch, until_epoch, &mut seq, &mut out)
+        read_month_file(file, since_epoch, until_epoch, build_prefix, &mut seq, &mut out)
             .map_err(|e| format!("读取日志文件 {} 失败：{e}", path.display()))?;
     }
     Ok(out)
@@ -156,6 +173,7 @@ fn read_month_file(
     file: fs::File,
     since_epoch: Option<i64>,
     until_epoch: i64,
+    build_prefix: Option<&str>,
     seq: &mut usize,
     out: &mut LoadedStats,
 ) -> io::Result<()> {
@@ -219,7 +237,8 @@ fn read_month_file(
             Some(since) => epoch >= since && epoch <= until_epoch,
             None => true,
         };
-        if in_window {
+        let build_matched = build_prefix.is_none_or(|prefix| rec.build.starts_with(prefix));
+        if in_window && build_matched {
             out.records.push(IndexedRecord { epoch_secs: epoch, seq: *seq, record: rec });
             *seq += 1;
         }
@@ -243,7 +262,7 @@ where
     let now = UtcTimestamp::now();
     let since_epoch = opts.days.map(|d| window_since_epoch(now, d));
     let resolved = config::stats_read_dir();
-    let mut loaded = match load_stats(resolved.as_ref(), since_epoch, now.epoch_secs) {
+    let mut loaded = match load_stats(resolved.as_ref(), since_epoch, now.epoch_secs, opts.build.as_deref()) {
         Ok(l) => l,
         Err(msg) => {
             eprintln!("agy-ptc stats: {msg}");
@@ -445,7 +464,8 @@ pub(crate) fn render_text_summary(
         _ => format!("全部留存记录（截至 {}）", now.format_rfc3339()),
     };
     let mut out = String::new();
-    out.push_str(&format!("agy-ptc 调用统计汇总 | {range}\n"));
+    let build_suffix = opts.build.as_deref().map_or_else(String::new, |p| format!(" | 构建前缀={p}"));
+    out.push_str(&format!("agy-ptc 调用统计汇总 | {range}{build_suffix}\n"));
     if loaded.records.is_empty() {
         out.push_str("暂无匹配的调用统计记录。\n");
         if loaded.skipped_bad_lines > 0 {
@@ -670,6 +690,10 @@ pub(crate) fn render_text_summary(
         out.push_str("\n按构建版本对比（--by-version）：\n");
         for g in &groups {
             let gc = &g.core;
+            let first_date = &g.first_ts[..10];
+            let last_date = &g.last_ts[..10];
+            let date_range =
+                if first_date == last_date { first_date.to_string() } else { format!("{first_date}..{last_date}") };
             let avg_text = match gc.helpers.avg_per_run_code {
                 Some(v) => format!("{v:.2}"),
                 None => "-".to_string(),
@@ -677,8 +701,9 @@ pub(crate) fn render_text_summary(
             let p50_text = gc.latency.total.p50.map_or_else(|| "-".to_string(), |v| format!("{v}ms"));
             let p95_text = gc.latency.total.p95.map_or_else(|| "-".to_string(), |v| format!("{v}ms"));
             out.push_str(&format!(
-                "- {} | 调用={}（run_code={}, run={}, unknown={}） | 正常率={:.1}% | 批处理均次={}（样本={}） | 总耗时 P50={} P95={}\n",
+                "- {} | {} | 调用={}（run_code={}, run={}, unknown={}） | 正常率={:.1}% | 批处理均次={}（样本={}） | 总耗时 P50={} P95={}\n",
                 g.build,
+                date_range,
                 gc.total_calls,
                 gc.run_code_calls,
                 gc.run_calls,
@@ -822,6 +847,7 @@ pub(crate) fn build_json_report(
         "query": {
             "days": opts.days,
             "all": opts.all,
+            "build": opts.build.as_deref(),
             "limit": opts.limit,
             "since_utc": since_epoch.map(|s| UtcTimestamp::from_epoch_secs(s).format_rfc3339()),
             "until_utc": now.format_rfc3339(),
@@ -957,6 +983,10 @@ pub(crate) fn build_json_report(
 
 struct VersionGroupSummary {
     build: String,
+    first_ts: String,
+    last_ts: String,
+    last_epoch_secs: i64,
+    last_seq: usize,
     core: CoreMetrics,
 }
 
@@ -965,6 +995,8 @@ impl VersionGroupSummary {
         let c = self.core;
         json!({
             "build": self.build,
+            "first_ts": self.first_ts,
+            "last_ts": self.last_ts,
             "total_calls": c.total_calls,
             "run_code_calls": c.run_code_calls,
             "run_calls": c.run_calls,
@@ -1002,17 +1034,38 @@ impl VersionGroupSummary {
 }
 
 fn aggregate_by_version(records: &[IndexedRecord]) -> Vec<VersionGroupSummary> {
-    let mut grouped: BTreeMap<&str, Vec<&CallRecord>> = BTreeMap::new();
+    let mut grouped: BTreeMap<&str, Vec<&IndexedRecord>> = BTreeMap::new();
     for item in records {
-        grouped.entry(item.record.build.as_str()).or_default().push(&item.record);
+        grouped.entry(item.record.build.as_str()).or_default().push(item);
     }
 
     let mut out = Vec::with_capacity(grouped.len());
-    for (build, recs) in grouped {
-        out.push(VersionGroupSummary { build: build.to_string(), core: CoreMetrics::from_records(recs) });
+    for (build, items) in grouped {
+        let mut min_epoch_secs = items[0].epoch_secs;
+        let mut last_key = (items[0].epoch_secs, items[0].seq);
+        for item in &items[1..] {
+            if item.epoch_secs < min_epoch_secs {
+                min_epoch_secs = item.epoch_secs;
+            }
+            let key = (item.epoch_secs, item.seq);
+            if key > last_key {
+                last_key = key;
+            }
+        }
+        let (last_epoch_secs, last_seq) = last_key;
+        let first_ts = UtcTimestamp::from_epoch_secs(min_epoch_secs).format_rfc3339();
+        let last_ts = UtcTimestamp::from_epoch_secs(last_epoch_secs).format_rfc3339();
+        let core = CoreMetrics::from_records(items.into_iter().map(|i| &i.record));
+        out.push(VersionGroupSummary { build: build.to_string(), first_ts, last_ts, last_epoch_secs, last_seq, core });
     }
 
-    out.sort_by(|a, b| b.core.total_calls.cmp(&a.core.total_calls).then_with(|| a.build.cmp(&b.build)));
+    out.sort_by(|a, b| {
+        b.last_epoch_secs
+            .cmp(&a.last_epoch_secs)
+            .then_with(|| b.last_seq.cmp(&a.last_seq))
+            .then_with(|| b.core.total_calls.cmp(&a.core.total_calls))
+            .then_with(|| a.build.cmp(&b.build))
+    });
     out
 }
 

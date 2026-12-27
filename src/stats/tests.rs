@@ -55,6 +55,17 @@ fn utc_time_roundtrip_and_month_helpers() {
     let leap = parse_rfc3339_utc("2024-02-29T23:59:59Z").expect("leap day");
     assert_eq!(UtcTimestamp::from_epoch_secs(leap).format_rfc3339(), "2024-02-29T23:59:59Z");
     assert_eq!(parse_rfc3339_utc("2025-02-29T00:00:00Z"), None);
+    assert_eq!(
+        parse_rfc3339_utc("0000-01-01T00:00:00Z").map(|s| UtcTimestamp::from_epoch_secs(s).format_rfc3339()).as_deref(),
+        Some("0000-01-01T00:00:00Z")
+    );
+    assert_eq!(
+        parse_rfc3339_utc("9999-12-31T23:59:59Z").map(|s| UtcTimestamp::from_epoch_secs(s).format_rfc3339()).as_deref(),
+        Some("9999-12-31T23:59:59Z")
+    );
+    // 兼容可归一化历史月份/日期（如 2026-+2-01），经 epoch 重新格式化后为规范 RFC3339 UTC
+    let non_canonical = parse_rfc3339_utc("2026-+2-01T00:00:00Z").expect("legacy signed month must remain readable");
+    assert_eq!(UtcTimestamp::from_epoch_secs(non_canonical).format_rfc3339(), "2026-02-01T00:00:00Z");
     assert_eq!(days_in_month(2024, 2), 29);
     assert_eq!(days_in_month(2025, 2), 28);
     assert_eq!(days_in_month(2000, 2), 29);
@@ -624,8 +635,11 @@ fn utc_retention_and_calendar_edge_cases() {
     assert!(!is_month_expired(2020, 0, day("2026-05-02T00:00:00Z")));
     assert!(!is_month_expired(2020, 13, day("2026-05-02T00:00:00Z")));
 
-    // 非法日期与文件名
+    // 非法日期与文件名（含负/带号年份）
     for bad_ts in [
+        "-002-01-01T00:00:00Z",
+        "-001-12-31T23:59:59Z",
+        "+002-01-01T00:00:00Z",
         "2025-02-29T00:00:00Z",
         "2026-04-31T00:00:00Z",
         "2026-05-01T24:00:00Z",
@@ -1461,4 +1475,63 @@ fn default_excerpt_hides_ok_only_unclean_and_other_views_keep_them() {
         let s = v.to_string();
         assert!(!s.contains("ok_unclean") && !s.contains("caller_unclean"), "JSON 契约不带文本标注");
     }
+}
+
+/// `--build <prefix>` 参数校验与前缀过滤单测：覆盖重复、缺值、空串、前导 `-`、65B 超长、非法字符与 64B 边界、大小写敏感多匹配。
+#[test]
+fn build_prefix_option_validation_and_case_sensitive_filtering() {
+    let parse = |args: &[&str]| QueryOpts::parse(args.iter().map(|s| s.to_string()));
+
+    let too_long = "a".repeat(65);
+    for bad in [
+        vec!["--build"],
+        vec!["--build", ""],
+        vec!["--build", "-h"],
+        vec!["--build", "-V"],
+        vec!["--build", "-"],
+        vec!["--build", "-custom"],
+        vec!["--build", "--json"],
+        vec!["--build", "0.2.0", "--build", "0.3.0"],
+        vec!["--build", "0.2.0 bad"],
+        vec!["--build", "0.2.0/abc"],
+        vec!["--build", "0.2.0+中文"],
+        vec!["--build", too_long.as_str()],
+    ] {
+        assert!(parse(&bad).is_err(), "expected error for {bad:?}");
+    }
+
+    let max_valid = "a".repeat(64);
+    for ok in ["0.2.0", "0.2.0+2ed1b12", "0.2.0+2ed1b12-dirty", "A_z.0+9-1", max_valid.as_str()] {
+        let opts = parse(&["--build", ok]).unwrap_or_else(|e| panic!("should accept {ok:?}: {e}"));
+        assert_eq!(opts.build.as_deref(), Some(ok));
+    }
+    assert_eq!(parse(&[]).unwrap().build, None);
+
+    // 真实目录读取：大小写敏感前缀匹配（含 -dirty 多匹配）、过滤前统计坏行与零匹配
+    let root = temp_dir("build-prefix-filter");
+    let stats_dir = root.join("stats");
+    fs::create_dir_all(&stats_dir).unwrap();
+    let lines = [
+        serde_json::to_string(&json!({"v":1,"ts":"2026-12-13T10:00:00Z","build":"0.2.0+2ed1b12","tool":"run","outcome":"completed","blame":"ok","total_ms":10})).unwrap(),
+        serde_json::to_string(&json!({"v":1,"ts":"2026-12-13T10:01:00Z","build":"0.2.0+2ed1b12-dirty","tool":"run","outcome":"completed","blame":"ok","total_ms":20})).unwrap(),
+        serde_json::to_string(&json!({"v":1,"ts":"2026-12-13T10:02:00Z","build":"0.2.0+2ED1B12","tool":"run","outcome":"completed","blame":"ok","total_ms":30})).unwrap(),
+        serde_json::to_string(&json!({"v":1,"ts":"2026-12-13T10:03:00Z","build":"0.1.0+2ed1b12","tool":"run","outcome":"completed","blame":"ok","total_ms":40})).unwrap(),
+        "corrupt-line".to_string(),
+        serde_json::to_string(&json!({"v":1,"ts":"-001-01-01T00:00:00Z","build":"0.2.0+2ed1b12","tool":"run","outcome":"completed","blame":"ok","total_ms":50})).unwrap(),
+    ];
+    fs::write(stats_dir.join("calls-2026-12.jsonl"), lines.join("\n") + "\n").unwrap();
+
+    let resolved = ResolvedStatsDir { path: stats_dir, origin: StatsDirOrigin::Custom };
+    let now = UtcTimestamp::from_epoch_secs(parse_rfc3339_utc("2026-12-13T12:00:00Z").unwrap());
+
+    let matched = super::cli::load_stats(Some(&resolved), None, now.epoch_secs, Some("0.2.0+2ed1b12")).unwrap();
+    assert_eq!(matched.skipped_bad_lines, 2);
+    let builds: Vec<&str> = matched.records.iter().map(|r| r.record.build.as_str()).collect();
+    assert_eq!(builds, vec!["0.2.0+2ed1b12", "0.2.0+2ed1b12-dirty"]);
+
+    let zero = super::cli::load_stats(Some(&resolved), None, now.epoch_secs, Some("0.9.9")).unwrap();
+    assert_eq!(zero.skipped_bad_lines, 2);
+    assert!(zero.records.is_empty());
+
+    let _ = fs::remove_dir_all(&root);
 }

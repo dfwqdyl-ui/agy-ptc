@@ -22,7 +22,7 @@ use common::{
 fn assert_frozen_json_shape(v: &Value) {
     assert_frozen_top_level(v);
 
-    for k in ["days", "all", "limit", "since_utc", "until_utc", "show_context"] {
+    for k in ["days", "all", "build", "limit", "since_utc", "until_utc", "show_context"] {
         assert!(v["query"].get(k).is_some(), "missing query.{k}: {v}");
     }
     for k in ["files_read", "records_matched", "skipped_bad_lines"] {
@@ -96,38 +96,54 @@ fn percentile_f64(sorted: &[f64], p: f64) -> f64 {
 #[test]
 fn stats_cli_parameter_validation_and_exit_codes() {
     // 1. 非法、越界、重复带值、冲突、未知参数均返回 2 且 stderr 打印用法
-    let bad_cases: &[&[&str]] = &[
-        &["--days", "0"],
-        &["--days", "3651"],
-        &["--days", "-1"],
-        &["--days", "not-a-num"],
-        &["--days"],
-        &["--days", "7", "--days", "14"],
-        &["--days", "7", "--all"],
-        &["--all", "--days", "1"],
-        &["--limit", "0"],
-        &["--limit", "10001"],
-        &["--limit", "-3"],
-        &["--limit", "abc"],
-        &["--limit"],
-        &["--limit", "5", "--limit", "10"],
-        &["--unknown"],
-        &["extra-positional"],
+    let too_long_build = "a".repeat(65);
+    let bad_cases: Vec<Vec<&str>> = vec![
+        vec!["--days", "0"],
+        vec!["--days", "3651"],
+        vec!["--days", "-1"],
+        vec!["--days", "not-a-num"],
+        vec!["--days"],
+        vec!["--days", "7", "--days", "14"],
+        vec!["--days", "7", "--all"],
+        vec!["--all", "--days", "1"],
+        vec!["--limit", "0"],
+        vec!["--limit", "10001"],
+        vec!["--limit", "-3"],
+        vec!["--limit", "abc"],
+        vec!["--limit"],
+        vec!["--limit", "5", "--limit", "10"],
+        vec!["--build"],
+        vec!["--build", ""],
+        vec!["--build", "-h"],
+        vec!["--build", "-V"],
+        vec!["--build", "-"],
+        vec!["--build", "-custom"],
+        vec!["--build", "--json"],
+        vec!["--build", "0.2.0", "--build", "0.3.0"],
+        vec!["--build", "0.2.0 bad"],
+        vec!["--build", "0.2.0/abc"],
+        vec!["--build", "0.2.0+中文"],
+        vec!["--build", too_long_build.as_str()],
+        vec!["--unknown"],
+        vec!["extra-positional"],
     ];
-    for args in bad_cases {
-        let out = StatsCmd::new().args(*args).run();
+    for args in &bad_cases {
+        let out = StatsCmd::new().args(args.iter().copied()).run();
         assert_eq!(out.code, 2, "args={args:?}, stdout={}, stderr={}", out.stdout, out.stderr);
         assert!(out.stderr.contains("usage: agy-ptc stats"), "missing usage for args={args:?}: {}", out.stderr);
+        assert!(out.stderr.contains("[--build <prefix>]"), "usage missing --build for args={args:?}: {}", out.stderr);
     }
 
     // 2. 合法边界参数在空目录与全损坏文件下均返回 0 且 --json 输出冻结结构
     let root = temp_root("stats-cli-exit-codes");
     let empty_dir = root.join("empty");
     fs::create_dir_all(&empty_dir).unwrap();
+    let max_build_64 = "b".repeat(64);
     for args in [
-        &["--days", "1", "--limit", "1"][..],
-        &["--days", "3650", "--limit", "10000", "--json"][..],
-        &["--all", "--defects", "--by-version", "--show-context", "--json"][..],
+        vec!["--days", "1", "--limit", "1"],
+        vec!["--days", "3650", "--limit", "10000", "--json"],
+        vec!["--all", "--build", max_build_64.as_str(), "--json"],
+        vec!["--all", "--defects", "--by-version", "--show-context", "--json"],
     ] {
         let out = StatsCmd::new().stats_dir(&empty_dir).args(args.iter().copied()).run();
         assert_eq!(out.code, 0, "args={args:?}, stderr={}", out.stderr);
@@ -135,8 +151,93 @@ fn stats_cli_parameter_validation_and_exit_codes() {
             let v: Value = serde_json::from_str(&out.stdout).expect("valid json");
             assert_frozen_json_shape(&v);
             assert_eq!(v["meta"]["records_matched"], 0);
+            if args.contains(&"--build") {
+                assert_eq!(v["query"]["build"], max_build_64);
+            } else {
+                assert!(v["query"]["build"].is_null());
+            }
         }
     }
+
+    // 2b. --build 前缀过滤黑盒：64B 精确边界、-dirty 多匹配、大小写敏感、--days + --build + --by-version 交集、过滤前坏行与零匹配
+    let build_dir = root.join("build-filter");
+    fs::create_dir_all(&build_dir).unwrap();
+    let now_file = root.join("now-build.txt");
+    fs::write(&now_file, "2026-12-13T18:00:00Z").unwrap();
+    let b_lines = [
+        // 窗口外（--days 2 起点 12-12T00:00:00Z 之前），但匹配前缀
+        serde_json::to_string(&json!({"v":1,"ts":"2026-12-10T10:00:00Z","build":"0.2.0+2ed1b12","tool":"run","outcome":"completed","blame":"ok","total_ms":10,"exe":"git"})).unwrap(),
+        // 窗口内 + 匹配 0.2.0+2ed1b12
+        serde_json::to_string(&json!({"v":1,"ts":"2026-12-12T10:00:00Z","build":"0.2.0+2ed1b12","tool":"run","outcome":"completed","blame":"ok","total_ms":20,"exe":"git"})).unwrap(),
+        // 窗口内 + 匹配 0.2.0+2ed1b12-dirty（同前缀多构建命中）
+        serde_json::to_string(&json!({"v":1,"ts":"2026-12-13T10:00:00Z","build":"0.2.0+2ed1b12-dirty","tool":"run","outcome":"completed","blame":"ok","total_ms":30,"exe":"rg"})).unwrap(),
+        // 窗口内但大小写不同，不得命中 0.2.0+2ed1b12
+        serde_json::to_string(&json!({"v":1,"ts":"2026-12-13T11:00:00Z","build":"0.2.0+2ED1B12","tool":"run","outcome":"completed","blame":"ok","total_ms":40,"exe":"git"})).unwrap(),
+        // 窗口内但 64 字节构建号
+        serde_json::to_string(&json!({"v":1,"ts":"2026-12-13T12:00:00Z","build":max_build_64,"tool":"run","outcome":"completed","blame":"ok","total_ms":50,"exe":"git"})).unwrap(),
+        // 过滤前坏行（损坏 JSON + 负年份），无论 --build 是否命中都须计入 skipped_bad_lines == 2
+        "broken-json-before-build-filter".to_string(),
+        serde_json::to_string(&json!({"v":1,"ts":"-002-01-01T00:00:00Z","build":"0.2.0+2ed1b12","tool":"run","outcome":"completed","blame":"ok","total_ms":60})).unwrap(),
+    ];
+    fs::write(build_dir.join("calls-2026-12.jsonl"), b_lines.join("\n") + "\n").unwrap();
+
+    // --days 2 + --build 0.2.0+2ed1b12 + --by-version：仅命中窗口内 2 个构建（dirty 更新排首位），坏行保持 2
+    let combo_json_out = StatsCmd::new()
+        .stats_dir(&build_dir)
+        .env("AGY_PTC_TEST_STATS_NOW_FILE", now_file.to_string_lossy())
+        .args(["--days", "2", "--build", "0.2.0+2ed1b12", "--by-version", "--json"])
+        .run();
+    assert_eq!(combo_json_out.code, 0, "stderr={}", combo_json_out.stderr);
+    let combo_v: Value = serde_json::from_str(&combo_json_out.stdout).expect("valid combo json");
+    assert_frozen_json_shape(&combo_v);
+    assert_eq!(combo_v["query"]["build"], "0.2.0+2ed1b12");
+    assert_eq!(combo_v["meta"]["records_matched"], 2);
+    assert_eq!(combo_v["meta"]["skipped_bad_lines"], 2);
+    let by_ver: Vec<&str> =
+        combo_v["by_version"].as_array().unwrap().iter().map(|r| r["build"].as_str().unwrap()).collect();
+    assert_eq!(by_ver, vec!["0.2.0+2ed1b12-dirty", "0.2.0+2ed1b12"]);
+
+    // 文本模式：传入 --build 时首行附 | 构建前缀=...，未传时不附
+    let combo_txt = StatsCmd::new()
+        .stats_dir(&build_dir)
+        .env("AGY_PTC_TEST_STATS_NOW_FILE", now_file.to_string_lossy())
+        .args(["--days", "2", "--build", "0.2.0+2ed1b12"])
+        .run();
+    assert_eq!(combo_txt.code, 0, "stderr={}", combo_txt.stderr);
+    let first_line = combo_txt.stdout.lines().next().unwrap_or("");
+    assert!(first_line.ends_with(" | 构建前缀=0.2.0+2ed1b12"), "unexpected header: {first_line}");
+    assert!(combo_txt.stdout.contains("总调用：2（run_code=0, run=2, unknown=0）"), "{}", combo_txt.stdout);
+    assert!(combo_txt.stdout.contains("已跳过损坏行 2 条"), "{}", combo_txt.stdout);
+
+    let no_build_txt = StatsCmd::new()
+        .stats_dir(&build_dir)
+        .env("AGY_PTC_TEST_STATS_NOW_FILE", now_file.to_string_lossy())
+        .arg("--all")
+        .run();
+    assert_eq!(no_build_txt.code, 0, "stderr={}", no_build_txt.stderr);
+    assert!(!no_build_txt.stdout.lines().next().unwrap_or("").contains("构建前缀="));
+
+    // 64 字节边界精确命中
+    let hit64 = StatsCmd::new()
+        .stats_dir(&build_dir)
+        .env("AGY_PTC_TEST_STATS_NOW_FILE", now_file.to_string_lossy())
+        .args(["--all", "--build", max_build_64.as_str(), "--json"])
+        .run();
+    assert_eq!(hit64.code, 0, "stderr={}", hit64.stderr);
+    let hit64_v: Value = serde_json::from_str(&hit64.stdout).expect("valid 64B json");
+    assert_eq!(hit64_v["meta"]["records_matched"], 1);
+    assert_eq!(hit64_v["meta"]["skipped_bad_lines"], 2);
+
+    // 零匹配返回退出码 0，仍展示构建前缀与过滤前坏行数
+    let zero_txt = StatsCmd::new()
+        .stats_dir(&build_dir)
+        .env("AGY_PTC_TEST_STATS_NOW_FILE", now_file.to_string_lossy())
+        .args(["--all", "--build", "9.9.9+nope"])
+        .run();
+    assert_eq!(zero_txt.code, 0, "stderr={}", zero_txt.stderr);
+    assert!(zero_txt.stdout.lines().next().unwrap_or("").ends_with(" | 构建前缀=9.9.9+nope"), "{}", zero_txt.stdout);
+    assert!(zero_txt.stdout.contains("暂无匹配的调用统计记录。"), "{}", zero_txt.stdout);
+    assert!(zero_txt.stdout.contains("已跳过损坏行 2 条"), "{}", zero_txt.stdout);
 
     // 全部为坏行的月文件也返回 0
     let corrupt_dir = root.join("all-corrupt");
