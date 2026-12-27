@@ -114,22 +114,43 @@ const allDead = async (files) => {
 /// 程序以 return 和 `process.exit(5)` 两种方式结束都一样。
 #[test]
 fn command_timeout_kills_only_its_tree_then_whole_job_at_end() {
+    let other_js = "const fs = require('fs'); fs.writeFileSync(process.argv[1], String(process.pid)); const end = Date.now() + 15000; const wait = () => { if (fs.existsSync(process.argv[2])) { console.log('other done'); return; } if (Date.now() >= end) process.exit(1); setTimeout(wait, 15); }; wait();";
     for h in Handshake::ALL {
         for (ending, want_tail) in [("return out", ""), ("console.log(out); process.exit(5)", "\n[exit 5]")] {
             let fx = Fixture::new("cmd-timeout");
             let _reaper = common::Reaper(fx.dir.clone());
-            let mut c = Client::connect(h);
+            // 显式保证 2 个 helper 槽位并清除继承的上限覆写，避免外部环境压成 1 时 other 占槽等待放行与 r 排队互等死锁。
+            let mut c = Client::connect_with(
+                h,
+                common::Spawn::default()
+                    .env("AGY_PTC_HELPER_CONCURRENCY", "2")
+                    .env_remove("AGY_PTC_TEST_HELPER_CONCURRENCY_CAP"),
+            );
             let code = format!(
                 r#"{ALL_DEAD_JS}{gate}
+                const fs = require("fs");
                 const node = process.execPath;
                 // 守护见证：干净结束时会被保留
                 await run(node, [{launcher}, {w_l}, {w_d}]);
                 await waitGo();
-                const other = run(node, ["-e", "setTimeout(() => console.log('other done'), 3000)"]);
+                const otherReady = {other_ready};
+                const otherRelease = {other_release};
+                const other = run(node, ["-e", {other_js}, otherReady, otherRelease]);
+                let otherPid = 0;
+                for (const end = Date.now() + 10000; Date.now() < end; await new Promise((r) => setTimeout(r, 15))) {{
+                  if (fs.existsSync(otherReady)) {{
+                    const p = Number(fs.readFileSync(otherReady, "utf8").trim());
+                    if (Number.isInteger(p) && p > 0) {{ otherPid = p; break; }}
+                  }}
+                }}
+                if (!otherPid) throw new Error("other command did not become ready within 10s");
+                if (!alive(otherPid)) throw new Error("other command died before timeout command started");
                 const t0 = Date.now();
                 const r = await run(node, [{launcher}, {t_l}, {t_d}, "stay"], {{ timeoutMs: 1500 }});
                 const elapsed = Date.now() - t0;
                 const treeDead = await allDead([{t_l}, {t_d}]);
+                if (!alive(otherPid)) throw new Error("other command died during command timeout");
+                fs.writeFileSync(otherRelease, "");
                 const o = await other;
                 const out = JSON.stringify({{ timedOut: r.timedOut, code: r.code, treeDead, quick: elapsed >= 1400 && elapsed < 7000, other: [o.code, o.stdout.trim(), o.timedOut] }});
                 {ending}"#,
@@ -137,6 +158,9 @@ fn command_timeout_kills_only_its_tree_then_whole_job_at_end() {
                 launcher = path_js(&fx.launcher),
                 w_l = path_js(&fx.pid_file("w-launcher")),
                 w_d = path_js(&fx.pid_file("w-daemon")),
+                other_ready = path_js(&fx.dir.join("other-ready")),
+                other_release = path_js(&fx.dir.join("other-release")),
+                other_js = common::js_str(other_js),
                 t_l = path_js(&fx.pid_file("t-launcher")),
                 t_d = path_js(&fx.pid_file("t-daemon")),
             );
