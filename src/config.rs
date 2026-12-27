@@ -40,16 +40,20 @@ pub const TEST_CAPTURE_TOTAL_BYTES: &str = "AGY_PTC_TEST_CAPTURE_TOTAL_BYTES";
 #[allow(dead_code)]
 pub const TEST_HEAVY: &str = "AGY_PTC_TEST_HEAVY";
 /// 测试专用：`1` 时跑性能回归判定，`record` 时重新测量并写入 perf/baseline.json（tests/accept_perf.rs）；
-/// 同时控制统计开关 A/B 的 P95 对照（tests/stats_cli_and_perf.rs，设为 `1` 或 `record` 时运行）。只由测试代码读取。
+/// 同时控制统计开关 A/B 的 P95 对照（tests/it/stats_cli_and_perf.rs，设为 `1` 或 `record` 时运行）。只由测试代码读取。
 #[allow(dead_code)]
 pub const TEST_PERF: &str = "AGY_PTC_TEST_PERF";
-/// 测试专用：换掉历史命令回放封闭层（tests/replay_hermetic.rs）的被测 `agy-ptc.exe`，默认是本次构建的产物。
+/// 测试专用：换掉历史命令回放封闭层（tests/it/replay_hermetic.rs）的被测 `agy-ptc.exe`，默认是本次构建的产物。
 /// 与 `TEST_REPLAY_RUNTIME` 配合，用旧构建证明回放用例能变红（见 tests/replay/README.md）。只由测试代码读取。
 #[allow(dead_code)]
 pub const TEST_REPLAY_EXE: &str = "AGY_PTC_TEST_REPLAY_EXE";
 /// 测试专用：换掉历史命令回放封闭层的被测运行时单文件，默认是本次构建配套的 `agy-ptc-runtime.cjs`。只由测试代码读取。
 #[allow(dead_code)]
 pub const TEST_REPLAY_RUNTIME: &str = "AGY_PTC_TEST_REPLAY_RUNTIME";
+/// 测试专用：设为 `"1"` 时，全部黑盒集成测试均覆盖 `server/discover` 与 `initialize` 双握手矩阵；
+/// 未设置或非 `"1"` 时仅协议契约专项跑双握手，其余业务用例跑宿主实际使用的 `server/discover`。只由测试代码读取。
+#[allow(dead_code)]
+pub const TEST_ALL_HANDSHAKES: &str = "AGY_PTC_TEST_ALL_HANDSHAKES";
 
 /// 运行时单文件的文件名。
 pub const RUNTIME_FILE_NAME: &str = "agy-ptc-runtime.cjs";

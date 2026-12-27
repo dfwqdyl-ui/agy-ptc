@@ -4,7 +4,8 @@
 //! - 每个用例自己启动一个服务端进程，`Client` 析构时强杀它。
 //! - 默认给服务端设 `AGY_PTC_RUNTIME`（指向仓库里提交的运行时单文件）和
 //!   `AGY_PTC_TEST_TEMP_DIR`（指向 cargo 的 target 临时目录，避免往系统临时目录写）。
-//! - 两条握手路径都要覆盖：用 `for h in Handshake::ALL { ... }`。
+//! - 协议契约专项覆盖两条握手路径：用 `for h in Handshake::ALL { ... }`；
+//!   其余业务用例用 `for &h in Handshake::matrix() { ... }`（默认跑 `server/discover`，设 `AGY_PTC_TEST_ALL_HANDSHAKES=1` 展开双握手矩阵）。
 #![allow(dead_code)]
 
 use std::io::{BufRead, BufReader, Write};
@@ -65,6 +66,18 @@ pub enum Handshake {
 
 impl Handshake {
     pub const ALL: [Handshake; 2] = [Handshake::Discover, Handshake::Initialize];
+    pub const DEFAULT: [Handshake; 1] = [Handshake::Discover];
+
+    /// 默认返回宿主实际使用的 `Discover` 单路径；仅当 `AGY_PTC_TEST_ALL_HANDSHAKES=1` 时返回完整双握手矩阵。
+    /// 协议契约专项测试（工具发现、基础调用、取消、在途断连、优雅关闭、跨调用会话、统计与子码守卫）直接遍历 `Handshake::ALL`。
+    pub fn matrix() -> &'static [Handshake] {
+        static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *ALL.get_or_init(|| std::env::var("AGY_PTC_TEST_ALL_HANDSHAKES").ok().as_deref() == Some("1")) {
+            &Self::ALL
+        } else {
+            &Self::DEFAULT
+        }
+    }
 }
 
 const PV: &str = "2026-07-28";

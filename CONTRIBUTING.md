@@ -44,6 +44,16 @@ cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
 ```
 
+By default, only protocol-contract integration tests run against both `server/discover` and
+`initialize` handshakes (`Handshake::ALL`), while remaining business cases run `server/discover`
+via `Handshake::matrix()`. Set `AGY_PTC_TEST_ALL_HANDSHAKES=1` to expand all `Handshake::matrix()`
+call sites across the full dual-handshake matrix:
+
+```powershell
+$env:AGY_PTC_TEST_ALL_HANDSHAKES = '1'
+cargo test --locked
+```
+
 ### Packaging & Self-Check
 
 ```powershell
