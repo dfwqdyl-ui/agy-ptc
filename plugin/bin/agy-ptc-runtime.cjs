@@ -1,4 +1,4 @@
-// agy-ptc-runtime version=0.2.0 source-hash=c44a211604963197
+// agy-ptc-runtime version=0.2.1 source-hash=c44a211604963197
 "use strict";
 var __getOwnPropNames = Object.getOwnPropertyNames;
 var __commonJS = (cb, mod) => function __require() {
@@ -298,7 +298,7 @@ var require_result = __commonJS({
     var fs = require("node:fs");
     var { errorLine } = require_program();
     var { classifyUserError } = require_errors();
-    var RUNTIME_VERSION = true ? "0.2.0" : "dev";
+    var RUNTIME_VERSION = true ? "0.2.1" : "dev";
     var RETURN_CAP = (() => {
       const max = 32 * 1024 * 1024;
       const n = Number.parseInt(process.env.AGY_PTC_TEST_RETURN_CAP_BYTES, 10);
