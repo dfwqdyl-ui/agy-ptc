@@ -548,14 +548,16 @@ pub fn wait_until(timeout: Duration, mut f: impl FnMut() -> bool) -> bool {
 
 pub mod proc {
     //! 真实 OS 进程状态的检查。PID 一拿到就打开并持有句柄，避免 PID 复用误判。
+    use std::os::windows::fs::MetadataExt;
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::path::Path;
 
-    use windows_sys::Win32::Foundation::WAIT_TIMEOUT;
+    use windows_sys::Win32::Foundation::{FILETIME, WAIT_TIMEOUT};
     use windows_sys::Win32::System::JobObjects::{IsProcessInJob, OpenJobObjectW};
     use windows_sys::Win32::System::SystemServices::JOB_OBJECT_QUERY;
     use windows_sys::Win32::System::Threading::{
-        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess,
-        WaitForSingleObject,
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+        TerminateProcess, WaitForSingleObject,
     };
 
     /// 持有进程句柄；析构时如果进程还活着就强杀（用例失败时也不污染本机）。
@@ -570,6 +572,33 @@ pub mod proc {
                 OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, 0, pid)
             };
             if h.is_null() { None } else { Some(Tracked { pid, h: unsafe { OwnedHandle::from_raw_handle(h) } }) }
+        }
+
+        /// 按 `*.pid` 文件打开进程句柄，仅当进程创建时间不晚于文件写入时间时返回 `Tracked`。
+        /// 防止清理已退出进程的陈旧 `.pid` 文件时，误杀 Windows 复用同 PID 的并行测试进程。
+        pub fn open_pid_file(path: &Path) -> Option<Tracked> {
+            let pid: u32 = std::fs::read_to_string(path).ok()?.trim().parse().ok()?;
+            let written_at = std::fs::metadata(path).ok()?.last_write_time();
+            let h = unsafe {
+                OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, 0, pid)
+            };
+            if h.is_null() {
+                return None;
+            }
+            let h = unsafe { OwnedHandle::from_raw_handle(h) };
+            let mut creation = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+            let mut exit = creation;
+            let mut kernel = creation;
+            let mut user = creation;
+            let ok = unsafe { GetProcessTimes(h.as_raw_handle(), &mut creation, &mut exit, &mut kernel, &mut user) };
+            if ok == 0 {
+                return None;
+            }
+            let created_at = (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime);
+            if created_at > written_at {
+                return None;
+            }
+            Some(Tracked { pid, h })
         }
 
         pub fn alive(&self) -> bool {
@@ -656,8 +685,7 @@ impl Drop for Reaper {
                 if p.is_dir() {
                     walk(&p);
                 } else if p.extension().is_some_and(|x| x == "pid") {
-                    let pid = std::fs::read_to_string(&p).ok().and_then(|s| s.trim().parse().ok());
-                    drop(pid.and_then(proc::Tracked::open));
+                    drop(proc::Tracked::open_pid_file(&p));
                 }
             }
         }

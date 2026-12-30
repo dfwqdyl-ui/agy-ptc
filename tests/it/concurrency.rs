@@ -322,9 +322,7 @@ fn daemon_left_by_one_call_does_not_block_another() {
             let t0 = Instant::now();
             for (i, (id, pid_file)) in calls.iter().enumerate() {
                 let r = c.wait(*id, Duration::from_secs(20)).expect("response");
-                if let Some(pid) = std::fs::read_to_string(pid_file).ok().and_then(|s| s.trim().parse().ok()) {
-                    daemons.extend(Tracked::open(pid));
-                }
+                daemons.extend(Tracked::open_pid_file(pid_file));
                 let want = if i % 2 == 0 { "leaker" } else { "quick" };
                 assert_eq!(text_of(&r), (want.to_string(), false), "{h:?} round {round} call {i}");
             }
@@ -423,4 +421,40 @@ fn noisy_concurrent_children_keep_stdout_clean() {
         let rest = c.shutdown(Duration::from_secs(10));
         assert!(rest.iter().all(|m| m["jsonrpc"] == "2.0"), "{h:?}");
     }
+}
+
+/// Reaper 清理 `.pid` 文件时校验进程创建时间：跳过晚于 `.pid` 写入时间的复用 PID，但仍强杀真正的残留进程。
+#[test]
+fn reaper_skips_recycled_pid_and_kills_live_owner() {
+    use std::process::{Command, Stdio};
+    use std::time::SystemTime;
+
+    let dir = common::test_temp_dir("reaper-pid-reuse");
+    let _rm = common::TempRoot(dir.clone());
+    let mut child = Command::new(common::node_exe())
+        .args(["-e", "setTimeout(() => {}, 30000)"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn sleeper");
+    let tracked = Tracked::open(child.id()).expect("track sleeper");
+
+    // 模拟已退出进程的陈旧 .pid（写入时间早于新进程创建时间）：Reaper 不应误杀
+    let stale_dir = dir.join("stale");
+    std::fs::create_dir_all(&stale_dir).unwrap();
+    let stale_pid = stale_dir.join("old.pid");
+    std::fs::write(&stale_pid, child.id().to_string()).unwrap();
+    let earlier = SystemTime::now() - Duration::from_secs(10);
+    std::fs::OpenOptions::new().write(true).open(&stale_pid).unwrap().set_modified(earlier).unwrap();
+    drop(common::Reaper(stale_dir));
+    assert!(tracked.alive(), "Reaper 误杀了创建时间晚于 .pid 文件的复用 PID 进程");
+
+    // 模拟真实残留进程的 .pid（写入时间晚于进程创建时间）：Reaper 必须强杀
+    let live_dir = dir.join("live");
+    std::fs::create_dir_all(&live_dir).unwrap();
+    std::fs::write(live_dir.join("cur.pid"), child.id().to_string()).unwrap();
+    drop(common::Reaper(live_dir));
+    assert!(common::wait_until(Duration::from_secs(2), || !tracked.alive()), "Reaper 未强杀真实残留进程");
+    let _ = child.wait();
 }

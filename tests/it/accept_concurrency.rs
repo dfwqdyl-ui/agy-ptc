@@ -275,8 +275,10 @@ fn aggregate_capture_memory_is_bounded() {
     assert!(!is_error, "{text}");
     let v: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{e}: {text}"));
     check_summary(&v, N, "agg");
-    // 单条保留多少取决于抢到的额度，只能断言非空；运行时读到的原始字节总数则是确定的
-    assert!(v["sum"].as_array().unwrap().iter().all(|s| s[4].as_u64().unwrap() > 0), "{v}");
+    // 并发 8 条共享 128 MiB（4 × 32 MiB）在途额度，满载时个别命令可能全程抢不到额度而保留 0 字节；
+    // 但 64 条总保留量至少 128 MiB，故至少 4 条非空，运行时读到的原始字节总数由下方 stats 精确断言。
+    let non_empty = v["sum"].as_array().unwrap().iter().filter(|s| s[4].as_u64().unwrap() > 0).count();
+    assert!(non_empty >= 4, "仅 {non_empty} 条保留了非空输出: {v}");
     assert!(c.shutdown_graceful(Duration::from_secs(10)).1);
     let records = common::read_stats(&stats_dir);
     assert_eq!(records.len(), 1, "{records:?}");
